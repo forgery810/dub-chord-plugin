@@ -107,9 +107,11 @@ jobs:
           codesign --force --deep --sign - "build-mac/Dub Synth.component"
           ./build-mac/test_vst3_mac "build-mac/Dub Synth.vst3/Contents/MacOS/Dub Synth"
 
-          mkdir -p "$HOME/Library/Audio/Plug-Ins/Components"
-          rm -rf "$HOME/Library/Audio/Plug-Ins/Components/Dub Synth.component"
-          cp -R "build-mac/Dub Synth.component" "$HOME/Library/Audio/Plug-Ins/Components/"
+          sudo mkdir -p "/Library/Audio/Plug-Ins/Components"
+          sudo rm -rf "/Library/Audio/Plug-Ins/Components/Dub Synth.component"
+          sudo cp -R "build-mac/Dub Synth.component" "/Library/Audio/Plug-Ins/Components/"
+          killall -9 AudioComponentRegistrar 2>/dev/null || true
+          sleep 1
           auval -v aumu Dub1 Frgy
 
       - name: Stage, Ad-Hoc Sign, and Package macOS release

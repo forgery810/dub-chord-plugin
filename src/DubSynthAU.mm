@@ -70,9 +70,9 @@ private:
 
 struct PropertyListenerEntry
 {
-    AudioUnitPropertyID       propId;
+    AudioUnitPropertyID           propId;
     AudioUnitPropertyListenerProc proc;
-    void*                     userData;
+    void*                         userData;
 };
 
 struct RenderNotifyEntry
@@ -89,6 +89,14 @@ struct DubSynthAUWrapper
     AudioComponentPlugInInterface iface;
     DubSynthAUInstance*           impl;
 };
+
+static bool isValidScope(AudioUnitScope scope)
+{
+    return scope == kAudioUnitScope_Global ||
+           scope == kAudioUnitScope_Input  ||
+           scope == kAudioUnitScope_Output ||
+           scope == kAudioUnitScope_Group;
+}
 
 class DubSynthAUInstance final : public dubsynth::IGuiParameterBridge
 {
@@ -112,6 +120,17 @@ public:
         scratchR_.resize(maxFrames_, 0.0f);
         engine_.prepare(streamFormat_.mSampleRate);
 
+        const int nParams = engine_.numParams();
+        initialDefaults_.resize((size_t)nParams, 0.0f);
+        for (int i = 0; i < nParams; ++i)
+        {
+            const auto& pr = engine_.param(i);
+            if (pr.kind == dubsynth::ParamSpec::Kind::Choice)
+                initialDefaults_[(size_t)i] = (float)engine_.getInt(i);
+            else
+                initialDefaults_[(size_t)i] = engine_.getNormalised(i);
+        }
+
         const int nProg = engine_.numPrograms();
         presets_.resize((size_t)nProg);
         for (int i = 0; i < nProg; ++i)
@@ -120,6 +139,7 @@ public:
             presets_[(size_t)i].presetName   = CFStringCreateWithCString(
                 kCFAllocatorDefault, engine_.programName(i), kCFStringEncodingUTF8);
         }
+        presentPresetNumber_ = engine_.currentProgram();
     }
 
     ~DubSynthAUInstance() override
@@ -127,6 +147,16 @@ public:
         for (auto& p : presets_)
         {
             if (p.presetName) CFRelease(p.presetName);
+        }
+        if (customPresetName_)
+        {
+            CFRelease(customPresetName_);
+            customPresetName_ = nullptr;
+        }
+        if (contextName_)
+        {
+            CFRelease(contextName_);
+            contextName_ = nullptr;
         }
     }
 
@@ -151,7 +181,14 @@ public:
     void selectPresetFromGui(int programIndex) override
     {
         engine_.setProgram(programIndex);
+        presentPresetNumber_ = programIndex;
+        if (customPresetName_)
+        {
+            CFRelease(customPresetName_);
+            customPresetName_ = nullptr;
+        }
         notifyPropertyChanged(kAudioUnitProperty_PresentPreset, kAudioUnitScope_Global, 0);
+        notifyPropertyChanged(kAudioUnitProperty_CurrentPreset, kAudioUnitScope_Global, 0);
         for (int i = 0; i < engine_.numParams(); ++i)
             sendAUEvent(kAudioUnitEvent_ParameterValueChange, (AudioUnitParameterID)i);
     }
@@ -180,12 +217,17 @@ public:
 
     OSStatus uninitialize()
     {
+        engine_.reset();
         initialized_ = false;
         return noErr;
     }
 
     OSStatus reset(AudioUnitScope /*scope*/, AudioUnitElement /*elem*/)
     {
+        {
+            std::lock_guard<std::mutex> lock(midiMutex_);
+            pendingMidi_.clear();
+        }
         engine_.reset();
         return noErr;
     }
@@ -203,54 +245,66 @@ public:
         switch (propId)
         {
             case kAudioUnitProperty_ElementCount:
+                if (!isValidScope(scope)) return kAudioUnitErr_InvalidScope;
                 size = sizeof(UInt32);
                 writable = false;
                 break;
 
             case kAudioUnitProperty_StreamFormat:
-                if (scope != kAudioUnitScope_Output || elem != 0)
-                    return kAudioUnitErr_InvalidElement;
+                if (scope == kAudioUnitScope_Input)  return kAudioUnitErr_InvalidElement;
+                if (scope != kAudioUnitScope_Output) return kAudioUnitErr_InvalidScope;
+                if (elem != 0)                       return kAudioUnitErr_InvalidElement;
                 size = sizeof(AudioStreamBasicDescription);
                 writable = true;
                 break;
 
             case kAudioUnitProperty_SampleRate:
-                if (scope != kAudioUnitScope_Output || elem != 0)
-                    return kAudioUnitErr_InvalidElement;
+                if (scope == kAudioUnitScope_Input)  return kAudioUnitErr_InvalidElement;
+                if (scope != kAudioUnitScope_Output) return kAudioUnitErr_InvalidScope;
+                if (elem != 0)                       return kAudioUnitErr_InvalidElement;
                 size = sizeof(Float64);
                 writable = true;
                 break;
 
+            case kAudioUnitProperty_ShouldAllocateBuffer:
+                if (scope == kAudioUnitScope_Input)  return kAudioUnitErr_InvalidElement;
+                if (scope != kAudioUnitScope_Output) return kAudioUnitErr_InvalidScope;
+                if (elem != 0)                       return kAudioUnitErr_InvalidElement;
+                size = sizeof(UInt32);
+                writable = true;
+                break;
+
             case kAudioUnitProperty_SupportedNumChannels:
-                if (scope != kAudioUnitScope_Global)
-                    return kAudioUnitErr_InvalidScope;
+                if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
                 size = sizeof(AUChannelInfo);
                 writable = false;
                 break;
 
             case kAudioUnitProperty_MaximumFramesPerSlice:
-                if (scope != kAudioUnitScope_Global)
-                    return kAudioUnitErr_InvalidScope;
+            case kAudioUnitProperty_RenderQuality:
+            case kAudioUnitProperty_OfflineRender:
+                if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
                 size = sizeof(UInt32);
                 writable = true;
                 break;
 
             case kAudioUnitProperty_Latency:
             case kAudioUnitProperty_TailTime:
-                if (scope != kAudioUnitScope_Global)
-                    return kAudioUnitErr_InvalidScope;
+            case kAudioUnitProperty_CPULoad:
+                if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
                 size = sizeof(Float64);
                 writable = false;
                 break;
 
             case kAudioUnitProperty_InPlaceProcessing:
-                if (scope != kAudioUnitScope_Global)
-                    return kAudioUnitErr_InvalidScope;
+            case kMusicDeviceProperty_InstrumentCount:
+                if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
                 size = sizeof(UInt32);
                 writable = false;
                 break;
 
             case kAudioUnitProperty_ParameterList:
+                if (!isValidScope(scope)) return kAudioUnitErr_InvalidScope;
                 if (scope == kAudioUnitScope_Global)
                     size = (UInt32)(engine_.numParams() * sizeof(AudioUnitParameterID));
                 else
@@ -259,16 +313,16 @@ public:
                 break;
 
             case kAudioUnitProperty_ParameterInfo:
-                if (scope != kAudioUnitScope_Global || (int)elem >= engine_.numParams())
-                    return kAudioUnitErr_InvalidParameter;
+                if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
+                if ((int)elem >= engine_.numParams()) return kAudioUnitErr_InvalidParameter;
                 size = sizeof(AudioUnitParameterInfo);
                 writable = false;
                 break;
 
             case kAudioUnitProperty_ParameterValueStrings:
             {
-                if (scope != kAudioUnitScope_Global || (int)elem >= engine_.numParams())
-                    return kAudioUnitErr_InvalidParameter;
+                if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
+                if ((int)elem >= engine_.numParams()) return kAudioUnitErr_InvalidParameter;
                 const auto& pr = engine_.param((int)elem);
                 if (pr.kind != dubsynth::ParamSpec::Kind::Choice || pr.choices.empty())
                     return kAudioUnitErr_InvalidProperty;
@@ -278,43 +332,44 @@ public:
             }
 
             case kAudioUnitProperty_FactoryPresets:
-                if (scope != kAudioUnitScope_Global)
-                    return kAudioUnitErr_InvalidScope;
+                if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
                 size = sizeof(CFArrayRef);
                 writable = false;
                 break;
 
             case kAudioUnitProperty_PresentPreset:
-                if (scope != kAudioUnitScope_Global)
-                    return kAudioUnitErr_InvalidScope;
+            case kAudioUnitProperty_CurrentPreset:
+                if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
                 size = sizeof(AUPreset);
                 writable = true;
                 break;
 
             case kAudioUnitProperty_ClassInfo:
-                if (scope != kAudioUnitScope_Global)
-                    return kAudioUnitErr_InvalidScope;
+                if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
                 size = sizeof(CFDictionaryRef);
                 writable = true;
                 break;
 
+            case kAudioUnitProperty_ContextName:
+                if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
+                size = sizeof(CFStringRef);
+                writable = true;
+                break;
+
             case kAudioUnitProperty_HostCallbacks:
-                if (scope != kAudioUnitScope_Global)
-                    return kAudioUnitErr_InvalidScope;
+                if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
                 size = sizeof(HostCallbackInfo);
                 writable = true;
                 break;
 
             case kAudioUnitProperty_CocoaUI:
-                if (scope != kAudioUnitScope_Global)
-                    return kAudioUnitErr_InvalidScope;
+                if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
                 size = sizeof(AudioUnitCocoaViewInfo);
                 writable = false;
                 break;
 
             case kDubSynthAUProp_GetBridge:
-                if (scope != kAudioUnitScope_Global)
-                    return kAudioUnitErr_InvalidScope;
+                if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
                 size = sizeof(void*);
                 writable = false;
                 break;
@@ -340,21 +395,22 @@ public:
         {
             case kAudioUnitProperty_ElementCount:
             {
+                if (!isValidScope(scope)) return kAudioUnitErr_InvalidScope;
                 if (*ioDataSize < sizeof(UInt32)) return kAudioUnitErr_InvalidPropertyValue;
                 UInt32 count = 0;
                 if (scope == kAudioUnitScope_Input)       count = 0;
                 else if (scope == kAudioUnitScope_Output) count = 1;
                 else if (scope == kAudioUnitScope_Global) count = 1;
                 else if (scope == kAudioUnitScope_Group)  count = 16;
-                else return kAudioUnitErr_InvalidScope;
                 *static_cast<UInt32*>(outData) = count;
                 *ioDataSize = sizeof(UInt32);
                 return noErr;
             }
 
             case kAudioUnitProperty_StreamFormat:
-                if (scope != kAudioUnitScope_Output || elem != 0)
-                    return kAudioUnitErr_InvalidElement;
+                if (scope == kAudioUnitScope_Input)  return kAudioUnitErr_InvalidElement;
+                if (scope != kAudioUnitScope_Output) return kAudioUnitErr_InvalidScope;
+                if (elem != 0)                       return kAudioUnitErr_InvalidElement;
                 if (*ioDataSize < sizeof(AudioStreamBasicDescription))
                     return kAudioUnitErr_InvalidPropertyValue;
                 *static_cast<AudioStreamBasicDescription*>(outData) = streamFormat_;
@@ -362,12 +418,22 @@ public:
                 return noErr;
 
             case kAudioUnitProperty_SampleRate:
-                if (scope != kAudioUnitScope_Output || elem != 0)
-                    return kAudioUnitErr_InvalidElement;
+                if (scope == kAudioUnitScope_Input)  return kAudioUnitErr_InvalidElement;
+                if (scope != kAudioUnitScope_Output) return kAudioUnitErr_InvalidScope;
+                if (elem != 0)                       return kAudioUnitErr_InvalidElement;
                 if (*ioDataSize < sizeof(Float64))
                     return kAudioUnitErr_InvalidPropertyValue;
                 *static_cast<Float64*>(outData) = streamFormat_.mSampleRate;
                 *ioDataSize = sizeof(Float64);
+                return noErr;
+
+            case kAudioUnitProperty_ShouldAllocateBuffer:
+                if (scope == kAudioUnitScope_Input)  return kAudioUnitErr_InvalidElement;
+                if (scope != kAudioUnitScope_Output) return kAudioUnitErr_InvalidScope;
+                if (elem != 0)                       return kAudioUnitErr_InvalidElement;
+                if (*ioDataSize < sizeof(UInt32)) return kAudioUnitErr_InvalidPropertyValue;
+                *static_cast<UInt32*>(outData) = shouldAllocateBuffer_;
+                *ioDataSize = sizeof(UInt32);
                 return noErr;
 
             case kAudioUnitProperty_SupportedNumChannels:
@@ -387,7 +453,22 @@ public:
                 *ioDataSize = sizeof(UInt32);
                 return noErr;
 
+            case kAudioUnitProperty_RenderQuality:
+                if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
+                if (*ioDataSize < sizeof(UInt32)) return kAudioUnitErr_InvalidPropertyValue;
+                *static_cast<UInt32*>(outData) = renderQuality_;
+                *ioDataSize = sizeof(UInt32);
+                return noErr;
+
+            case kAudioUnitProperty_OfflineRender:
+                if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
+                if (*ioDataSize < sizeof(UInt32)) return kAudioUnitErr_InvalidPropertyValue;
+                *static_cast<UInt32*>(outData) = offlineRender_;
+                *ioDataSize = sizeof(UInt32);
+                return noErr;
+
             case kAudioUnitProperty_Latency:
+            case kAudioUnitProperty_CPULoad:
                 if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
                 if (*ioDataSize < sizeof(Float64)) return kAudioUnitErr_InvalidPropertyValue;
                 *static_cast<Float64*>(outData) = 0.0;
@@ -408,8 +489,16 @@ public:
                 *ioDataSize = sizeof(UInt32);
                 return noErr;
 
+            case kMusicDeviceProperty_InstrumentCount:
+                if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
+                if (*ioDataSize < sizeof(UInt32)) return kAudioUnitErr_InvalidPropertyValue;
+                *static_cast<UInt32*>(outData) = 1;
+                *ioDataSize = sizeof(UInt32);
+                return noErr;
+
             case kAudioUnitProperty_ParameterList:
             {
+                if (!isValidScope(scope)) return kAudioUnitErr_InvalidScope;
                 if (scope != kAudioUnitScope_Global)
                 {
                     *ioDataSize = 0;
@@ -426,8 +515,8 @@ public:
 
             case kAudioUnitProperty_ParameterInfo:
             {
-                if (scope != kAudioUnitScope_Global || (int)elem >= engine_.numParams())
-                    return kAudioUnitErr_InvalidParameter;
+                if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
+                if ((int)elem >= engine_.numParams()) return kAudioUnitErr_InvalidParameter;
                 if (*ioDataSize < sizeof(AudioUnitParameterInfo))
                     return kAudioUnitErr_InvalidPropertyValue;
 
@@ -442,17 +531,17 @@ public:
                            | kAudioUnitParameterFlag_CFNameRelease;
                 if (pr.kind == dubsynth::ParamSpec::Kind::Choice)
                 {
-                    info.unit         = kAudioUnitUnit_Indexed;
+                    info.unit         = kAudioUnitParameterUnit_Indexed;
                     info.minValue     = 0.0f;
                     info.maxValue     = (float)std::max(0, (int)pr.choices.size() - 1);
-                    info.defaultValue = pr.def;
+                    info.defaultValue = initialDefaults_[(size_t)elem];
                 }
                 else
                 {
-                    info.unit         = kAudioUnitUnit_Generic;
-                    info.minValue     = pr.min;
-                    info.maxValue     = pr.max;
-                    info.defaultValue = pr.def;
+                    info.unit         = kAudioUnitParameterUnit_Generic;
+                    info.minValue     = 0.0f;
+                    info.maxValue     = 1.0f;
+                    info.defaultValue = initialDefaults_[(size_t)elem];
                 }
                 *static_cast<AudioUnitParameterInfo*>(outData) = info;
                 *ioDataSize = sizeof(AudioUnitParameterInfo);
@@ -461,8 +550,8 @@ public:
 
             case kAudioUnitProperty_ParameterValueStrings:
             {
-                if (scope != kAudioUnitScope_Global || (int)elem >= engine_.numParams())
-                    return kAudioUnitErr_InvalidParameter;
+                if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
+                if ((int)elem >= engine_.numParams()) return kAudioUnitErr_InvalidParameter;
                 const auto& pr = engine_.param((int)elem);
                 if (pr.kind != dubsynth::ParamSpec::Kind::Choice || pr.choices.empty())
                     return kAudioUnitErr_InvalidProperty;
@@ -494,14 +583,25 @@ public:
             }
 
             case kAudioUnitProperty_PresentPreset:
+            case kAudioUnitProperty_CurrentPreset:
             {
                 if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
                 if (*ioDataSize < sizeof(AUPreset)) return kAudioUnitErr_InvalidPropertyValue;
-                const int cur = engine_.currentProgram();
+
                 AUPreset p{};
-                p.presetNumber = cur;
-                p.presetName   = CFStringCreateWithCString(
-                    kCFAllocatorDefault, engine_.programName(cur), kCFStringEncodingUTF8);
+                p.presetNumber = presentPresetNumber_;
+                if (presentPresetNumber_ >= 0 && presentPresetNumber_ < (SInt32)presets_.size())
+                {
+                    p.presetName = presets_[(size_t)presentPresetNumber_].presetName;
+                    if (propId == kAudioUnitProperty_PresentPreset && p.presetName)
+                        CFRetain(p.presetName);
+                }
+                else
+                {
+                    p.presetName = customPresetName_ ? customPresetName_ : CFSTR("Untitled");
+                    if (propId == kAudioUnitProperty_PresentPreset && p.presetName)
+                        CFRetain(p.presetName);
+                }
                 *static_cast<AUPreset*>(outData) = p;
                 *ioDataSize = sizeof(AUPreset);
                 return noErr;
@@ -525,11 +625,19 @@ public:
                 putInt32(CFSTR(kAUPresetSubtypeKey),      (SInt32)kAUSubtype);
                 putInt32(CFSTR(kAUPresetManufacturerKey), (SInt32)kAUManufacturer);
                 putInt32(CFSTR(kAUPresetVersionKey),      kAUVersion);
+                putInt32(CFSTR("preset-number"),          presentPresetNumber_);
 
-                CFStringRef pName = CFStringCreateWithCString(
-                    kCFAllocatorDefault, engine_.programName(engine_.currentProgram()), kCFStringEncodingUTF8);
-                CFDictionarySetValue(dict, CFSTR(kAUPresetNameKey), pName);
-                CFRelease(pName);
+                if (presentPresetNumber_ < 0 && customPresetName_)
+                {
+                    CFDictionarySetValue(dict, CFSTR(kAUPresetNameKey), customPresetName_);
+                }
+                else
+                {
+                    CFStringRef pName = CFStringCreateWithCString(
+                        kCFAllocatorDefault, engine_.programName(engine_.currentProgram()), kCFStringEncodingUTF8);
+                    CFDictionarySetValue(dict, CFSTR(kAUPresetNameKey), pName);
+                    CFRelease(pName);
+                }
 
                 std::vector<uint8_t> stateBytes;
                 engine_.saveState(stateBytes);
@@ -537,13 +645,21 @@ public:
                     kCFAllocatorDefault,
                     stateBytes.data(),
                     (CFIndex)stateBytes.size());
-                CFDictionarySetValue(dict, CFSTR("dubsynth-state"), stateData);
+                CFDictionarySetValue(dict, CFSTR(kAUPresetDataKey), stateData);
                 CFRelease(stateData);
 
                 *static_cast<CFDictionaryRef*>(outData) = dict;
                 *ioDataSize = sizeof(CFDictionaryRef);
                 return noErr;
             }
+
+            case kAudioUnitProperty_ContextName:
+                if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
+                if (*ioDataSize < sizeof(CFStringRef)) return kAudioUnitErr_InvalidPropertyValue;
+                if (contextName_) CFRetain(contextName_);
+                *static_cast<CFStringRef*>(outData) = contextName_;
+                *ioDataSize = sizeof(CFStringRef);
+                return noErr;
 
             case kAudioUnitProperty_HostCallbacks:
                 if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
@@ -592,28 +708,34 @@ public:
         {
             case kAudioUnitProperty_StreamFormat:
             {
-                if (scope != kAudioUnitScope_Output || elem != 0)
-                    return kAudioUnitErr_InvalidElement;
+                if (scope == kAudioUnitScope_Input)  return kAudioUnitErr_InvalidElement;
+                if (scope != kAudioUnitScope_Output) return kAudioUnitErr_InvalidScope;
+                if (elem != 0)                       return kAudioUnitErr_InvalidElement;
                 if (initialized_) return kAudioUnitErr_Initialized;
                 if (inDataSize < sizeof(AudioStreamBasicDescription))
                     return kAudioUnitErr_InvalidPropertyValue;
                 const auto& asbd = *static_cast<const AudioStreamBasicDescription*>(inData);
+                const UInt32 reqFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | kAudioFormatFlagIsNonInterleaved;
                 if (asbd.mFormatID != kAudioFormatLinearPCM ||
                     asbd.mChannelsPerFrame != 2 ||
                     asbd.mBitsPerChannel != 32 ||
-                    (asbd.mFormatFlags & kAudioFormatFlagIsFloat) == 0 ||
-                    (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) == 0 ||
-                    asbd.mSampleRate <= 0.0)
+                    asbd.mBytesPerFrame != sizeof(float) ||
+                    asbd.mBytesPerPacket != sizeof(float) ||
+                    asbd.mFramesPerPacket != 1 ||
+                    (asbd.mFormatFlags & reqFlags) != reqFlags ||
+                    asbd.mSampleRate < 0.0)
                     return kAudioUnitErr_FormatNotSupported;
-                streamFormat_ = asbd;
+                if (asbd.mSampleRate > 0.0)
+                    streamFormat_.mSampleRate = asbd.mSampleRate;
                 notifyPropertyChanged(propId, scope, elem);
                 return noErr;
             }
 
             case kAudioUnitProperty_SampleRate:
             {
-                if (scope != kAudioUnitScope_Output || elem != 0)
-                    return kAudioUnitErr_InvalidElement;
+                if (scope == kAudioUnitScope_Input)  return kAudioUnitErr_InvalidElement;
+                if (scope != kAudioUnitScope_Output) return kAudioUnitErr_InvalidScope;
+                if (elem != 0)                       return kAudioUnitErr_InvalidElement;
                 if (initialized_) return kAudioUnitErr_Initialized;
                 if (inDataSize < sizeof(Float64))
                     return kAudioUnitErr_InvalidPropertyValue;
@@ -621,6 +743,17 @@ public:
                 if (sr <= 0.0) return kAudioUnitErr_InvalidPropertyValue;
                 streamFormat_.mSampleRate = sr;
                 notifyPropertyChanged(propId, scope, elem);
+                return noErr;
+            }
+
+            case kAudioUnitProperty_ShouldAllocateBuffer:
+            {
+                if (scope == kAudioUnitScope_Input)  return kAudioUnitErr_InvalidElement;
+                if (scope != kAudioUnitScope_Output) return kAudioUnitErr_InvalidScope;
+                if (elem != 0)                       return kAudioUnitErr_InvalidElement;
+                if (initialized_) return kAudioUnitErr_Initialized;
+                if (inDataSize < sizeof(UInt32)) return kAudioUnitErr_InvalidPropertyValue;
+                shouldAllocateBuffer_ = (*static_cast<const UInt32*>(inData) != 0) ? 1u : 0u;
                 return noErr;
             }
 
@@ -632,18 +765,55 @@ public:
                 notifyPropertyChanged(propId, scope, elem);
                 return noErr;
 
+            case kAudioUnitProperty_RenderQuality:
+                if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
+                if (inDataSize < sizeof(UInt32)) return kAudioUnitErr_InvalidPropertyValue;
+                renderQuality_ = *static_cast<const UInt32*>(inData);
+                notifyPropertyChanged(propId, scope, elem);
+                return noErr;
+
+            case kAudioUnitProperty_OfflineRender:
+                if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
+                if (inDataSize < sizeof(UInt32)) return kAudioUnitErr_InvalidPropertyValue;
+                offlineRender_ = (*static_cast<const UInt32*>(inData) != 0) ? 1u : 0u;
+                notifyPropertyChanged(propId, scope, elem);
+                return noErr;
+
             case kAudioUnitProperty_PresentPreset:
+            case kAudioUnitProperty_CurrentPreset:
             {
                 if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
                 if (inDataSize < sizeof(AUPreset)) return kAudioUnitErr_InvalidPropertyValue;
                 const auto& p = *static_cast<const AUPreset*>(inData);
-                if (p.presetNumber >= 0 && p.presetNumber < engine_.numPrograms())
+                if (p.presetNumber >= 0)
                 {
+                    if (p.presetNumber >= engine_.numPrograms())
+                        return kAudioUnitErr_InvalidPropertyValue;
                     engine_.setProgram(p.presetNumber);
-                    notifyPropertyChanged(propId, scope, elem);
-                    return noErr;
+                    presentPresetNumber_ = p.presetNumber;
+                    if (customPresetName_)
+                    {
+                        CFRelease(customPresetName_);
+                        customPresetName_ = nullptr;
+                    }
+                    for (int i = 0; i < engine_.numParams(); ++i)
+                        sendAUEvent(kAudioUnitEvent_ParameterValueChange, (AudioUnitParameterID)i);
                 }
-                return kAudioUnitErr_InvalidPropertyValue;
+                else
+                {
+                    // Negative presetNumber indicates a host/user custom preset
+                    presentPresetNumber_ = p.presetNumber;
+                    if (customPresetName_)
+                    {
+                        CFRelease(customPresetName_);
+                        customPresetName_ = nullptr;
+                    }
+                    if (p.presetName)
+                        customPresetName_ = CFStringCreateCopy(kCFAllocatorDefault, p.presetName);
+                }
+                notifyPropertyChanged(kAudioUnitProperty_PresentPreset, scope, elem);
+                notifyPropertyChanged(kAudioUnitProperty_CurrentPreset, scope, elem);
+                return noErr;
             }
 
             case kAudioUnitProperty_ClassInfo:
@@ -654,14 +824,62 @@ public:
                 if (!dict || CFGetTypeID(dict) != CFDictionaryGetTypeID())
                     return kAudioUnitErr_InvalidPropertyValue;
 
-                CFDataRef stateData = static_cast<CFDataRef>(CFDictionaryGetValue(dict, CFSTR("dubsynth-state")));
-                if (stateData && CFGetTypeID(stateData) == CFDataGetTypeID())
+                auto checkInt32Key = [&](CFStringRef key, SInt32 expected) -> bool {
+                    CFTypeRef v = CFDictionaryGetValue(dict, key);
+                    if (!v) return false;
+                    if (CFGetTypeID(v) != CFNumberGetTypeID()) return false;
+                    SInt32 actual = 0;
+                    CFNumberGetValue(static_cast<CFNumberRef>(v), kCFNumberSInt32Type, &actual);
+                    return actual == expected;
+                };
+
+                if (!checkInt32Key(CFSTR(kAUPresetTypeKey), (SInt32)kAUType) ||
+                    !checkInt32Key(CFSTR(kAUPresetSubtypeKey), (SInt32)kAUSubtype) ||
+                    !checkInt32Key(CFSTR(kAUPresetManufacturerKey), (SInt32)kAUManufacturer))
                 {
+                    return kAudioUnitErr_InvalidPropertyValue;
+                }
+
+                CFTypeRef numRef = CFDictionaryGetValue(dict, CFSTR("preset-number"));
+                if (numRef && CFGetTypeID(numRef) == CFNumberGetTypeID())
+                {
+                    SInt32 pNum = 0;
+                    CFNumberGetValue(static_cast<CFNumberRef>(numRef), kCFNumberSInt32Type, &pNum);
+                    presentPresetNumber_ = pNum;
+                }
+
+                CFTypeRef nameRef = CFDictionaryGetValue(dict, CFSTR(kAUPresetNameKey));
+                if (nameRef && CFGetTypeID(nameRef) == CFStringGetTypeID())
+                {
+                    if (customPresetName_) CFRelease(customPresetName_);
+                    customPresetName_ = CFStringCreateCopy(kCFAllocatorDefault, static_cast<CFStringRef>(nameRef));
+                }
+
+                CFTypeRef stateRef = CFDictionaryGetValue(dict, CFSTR(kAUPresetDataKey));
+                if (stateRef && CFGetTypeID(stateRef) == CFDataGetTypeID())
+                {
+                    CFDataRef stateData = static_cast<CFDataRef>(stateRef);
                     const uint8_t* bytes = reinterpret_cast<const uint8_t*>(CFDataGetBytePtr(stateData));
                     const CFIndex len = CFDataGetLength(stateData);
                     if (bytes && len > 0)
                         engine_.loadState(bytes, (size_t)len);
                 }
+                notifyPropertyChanged(propId, scope, elem);
+                return noErr;
+            }
+
+            case kAudioUnitProperty_ContextName:
+            {
+                if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
+                if (inDataSize < sizeof(CFStringRef)) return kAudioUnitErr_InvalidPropertyValue;
+                CFStringRef str = *static_cast<const CFStringRef*>(inData);
+                if (contextName_)
+                {
+                    CFRelease(contextName_);
+                    contextName_ = nullptr;
+                }
+                if (str && CFGetTypeID(str) == CFStringGetTypeID())
+                    contextName_ = CFStringCreateCopy(kCFAllocatorDefault, str);
                 notifyPropertyChanged(propId, scope, elem);
                 return noErr;
             }
@@ -687,7 +905,11 @@ public:
         if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
         if (elem != 0) return kAudioUnitErr_InvalidElement;
         if ((int)paramId >= engine_.numParams()) return kAudioUnitErr_InvalidParameter;
-        *outValue = engine_.get((int)paramId);
+        const auto& pr = engine_.param((int)paramId);
+        if (pr.kind == dubsynth::ParamSpec::Kind::Choice)
+            *outValue = (AudioUnitParameterValue)engine_.getInt((int)paramId);
+        else
+            *outValue = (AudioUnitParameterValue)engine_.getNormalised((int)paramId);
         return noErr;
     }
 
@@ -701,7 +923,10 @@ public:
         if (elem != 0) return kAudioUnitErr_InvalidElement;
         if ((int)paramId >= engine_.numParams()) return kAudioUnitErr_InvalidParameter;
         const auto& pr = engine_.param((int)paramId);
-        engine_.setNormalised((int)paramId, pr.toNormalised(value));
+        if (pr.kind == dubsynth::ParamSpec::Kind::Choice)
+            engine_.set((int)paramId, std::round(value));
+        else
+            engine_.setNormalised((int)paramId, value);
         return noErr;
     }
 
@@ -776,7 +1001,10 @@ public:
         if (msgType == 0xC0) // Program Change
         {
             if ((int)data1 < engine_.numPrograms())
+            {
                 engine_.setProgram((int)data1);
+                presentPresetNumber_ = (SInt32)data1;
+            }
             return noErr;
         }
         if (msgType == 0xB0)
@@ -869,11 +1097,22 @@ public:
 
         float* outL = static_cast<float*>(ioData->mBuffers[0].mData);
         float* outR = static_cast<float*>(ioData->mBuffers[1].mData);
-        if (!outL) { outL = scratchL_.data(); ioData->mBuffers[0].mData = outL; }
-        if (!outR) { outR = scratchR_.data(); ioData->mBuffers[1].mData = outR; }
+        if (!outL)
+        {
+            if (!shouldAllocateBuffer_) return kAudio_ParamError;
+            outL = scratchL_.data();
+            ioData->mBuffers[0].mData = outL;
+        }
+        if (!outR)
+        {
+            if (!shouldAllocateBuffer_) return kAudio_ParamError;
+            outR = scratchR_.data();
+            ioData->mBuffers[1].mData = outR;
+        }
         ioData->mBuffers[0].mDataByteSize = inNumberFrames * sizeof(float);
         ioData->mBuffers[1].mDataByteSize = inNumberFrames * sizeof(float);
 
+        if (inNumberFrames > 0)
         {
             ScopedDenormalsOffAU denormalsGuard;
             engine_.processBlock(
@@ -935,9 +1174,16 @@ private:
     AudioStreamBasicDescription streamFormat_{};
     HostCallbackInfo            hostCallbacks_{};
     UInt32                      maxFrames_ = 4096;
+    UInt32                      shouldAllocateBuffer_ = 1;
+    UInt32                      renderQuality_ = 127;
+    UInt32                      offlineRender_ = 0;
     bool                        initialized_ = false;
     int                         viewWidth_  = 1180;
     int                         viewHeight_ = 720;
+    SInt32                      presentPresetNumber_ = 0;
+    CFStringRef                 customPresetName_ = nullptr;
+    CFStringRef                 contextName_ = nullptr;
+    std::vector<float>          initialDefaults_;
     std::vector<float>          scratchL_, scratchR_;
     std::vector<AUPreset>       presets_;
     std::mutex                  listenerMutex_;

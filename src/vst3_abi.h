@@ -1,9 +1,9 @@
-// vst3_abi.h - Clean-room VST 3.7+ binary interface definitions for Windows x64.
+// vst3_abi.h - Clean-room VST 3.7+ binary interface definitions for Windows x64 & macOS Universal.
 //
 // SPDX-License-Identifier: MIT
 //
-// Describes the standard COM-compatible binary layout, vtables, struct alignments,
-// and interface UIDs required by VST3 hosts on Windows.
+// Describes the standard COM-compatible (Windows) and non-COM (macOS/Linux) binary layout,
+// vtables, struct alignments, and interface UIDs required by VST3 hosts.
 
 #ifndef DUB_SYNTH_VST3_ABI_H
 #define DUB_SYNTH_VST3_ABI_H
@@ -58,7 +58,8 @@ using SampleRate  = double;
 using TSamples    = int64;
 using TQuarterNotes = double;
 
-// Windows COM_COMPATIBLE = 1 result codes
+// Platform-appropriate VST3 result codes (COM_COMPATIBLE=1 on Windows, 0 on macOS/Linux)
+#if defined(_WIN32)
 enum : tresult
 {
     kNoInterface     = static_cast<tresult>(0x80004002L), // E_NOINTERFACE
@@ -71,6 +72,20 @@ enum : tresult
     kNotInitialized  = static_cast<tresult>(0x8000FFFFL), // E_UNEXPECTED
     kOutOfMemory     = static_cast<tresult>(0x8007000EL)  // E_OUTOFMEMORY
 };
+#else
+enum : tresult
+{
+    kNoInterface     = -1,
+    kResultOk        = 0,
+    kResultTrue      = kResultOk,
+    kResultFalse     = 1,
+    kInvalidArgument = 2,
+    kNotImplemented  = 3,
+    kInternalError   = 4,
+    kNotInitialized  = 5,
+    kOutOfMemory     = 6
+};
+#endif
 
 // Windows COM GUID byte layout for INLINE_UID(l1, l2, l3, l4)
 #define VST3_COM_UID(l1, l2, l3, l4) { \
@@ -83,6 +98,24 @@ enum : tresult
     (char)(((uint32)(l4) >> 24) & 0xFF), (char)(((uint32)(l4) >> 16) & 0xFF), \
     (char)(((uint32)(l4) >>  8) & 0xFF), (char)(((uint32)(l4)      ) & 0xFF)  \
 }
+
+// Non-COM big-endian byte layout used on macOS/Linux (COM_COMPATIBLE=0)
+#define VST3_RAW_UID(l1, l2, l3, l4) { \
+    (char)(((uint32)(l1) >> 24) & 0xFF), (char)(((uint32)(l1) >> 16) & 0xFF), \
+    (char)(((uint32)(l1) >>  8) & 0xFF), (char)(((uint32)(l1)      ) & 0xFF), \
+    (char)(((uint32)(l2) >> 24) & 0xFF), (char)(((uint32)(l2) >> 16) & 0xFF), \
+    (char)(((uint32)(l2) >>  8) & 0xFF), (char)(((uint32)(l2)      ) & 0xFF), \
+    (char)(((uint32)(l3) >> 24) & 0xFF), (char)(((uint32)(l3) >> 16) & 0xFF), \
+    (char)(((uint32)(l3) >>  8) & 0xFF), (char)(((uint32)(l3)      ) & 0xFF), \
+    (char)(((uint32)(l4) >> 24) & 0xFF), (char)(((uint32)(l4) >> 16) & 0xFF), \
+    (char)(((uint32)(l4) >>  8) & 0xFF), (char)(((uint32)(l4)      ) & 0xFF)  \
+}
+
+#if defined(_WIN32)
+  #define VST3_NATIVE_UID(l1, l2, l3, l4) VST3_COM_UID(l1, l2, l3, l4)
+#else
+  #define VST3_NATIVE_UID(l1, l2, l3, l4) VST3_RAW_UID(l1, l2, l3, l4)
+#endif
 
 // Matches both Windows COM byte order and non-COM big-endian byte order
 inline bool iidEqual(const char* a, uint32 l1, uint32 l2, uint32 l3, uint32 l4)

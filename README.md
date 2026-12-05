@@ -3,7 +3,9 @@
 ![Dub Synth Screenshot](docs/gui_preview.png)
 
 **Manufacturer:** Forgery  
-**Format:** 64-bit Windows VST3 Instrument (`Dub Synth.vst3`)  
+**Formats:**
+- **Windows:** 64-bit VST3 Instrument (`Dub Synth.vst3`)
+- **macOS (11.0+ Universal `arm64` + `x86_64`):** VST3 (`Dub Synth.vst3`) & Audio Unit (`Dub Synth.component`)  
 **Polyphony:** 8-Voice Polyphonic Chord / Unison Stack (`32 Main Oscillators + 8 Sub Oscillators`)  
 **GUI Resolution:** Resizable (`50%`–`200%`, `1180 x 720` default) Single-Panel Hardware Amber Interface  
 **License:** MIT
@@ -12,7 +14,7 @@
 
 ## Overview
 
-**Dub Synth (`DUB-01`)** is a native 64-bit Windows VST3 instrument plugin with zero external runtime dependencies.
+**Dub Synth (`DUB-01`)** is a native cross-platform (**Windows x64** & **macOS Universal Apple Silicon + Intel**) VST3 & AU instrument plugin with zero external runtime dependencies.
 
 All **77 synth & FX parameters** (`81` total VST3 host parameters including Program Change & MIDI CCs), **6 factory presets**, **dual glowing amber hardware CRT scopes**, **live `HP / LP / BP` filter response display**, **8-voice activity LEDs**, **per-stage gain-staging faders & 3-color clip LEDs**, **stereo L/R peak meters**, and **one-click chord auditioning** are accessible on a single proportionally resizable panel (`50%`–`200%` via host window edges or the bottom-right corner grip — right-click the grip for zoom presets or double-click to reset to `100%`).
 
@@ -20,13 +22,36 @@ All **77 synth & FX parameters** (`81` total VST3 host parameters including Prog
 
 ## Installing from GitHub Releases (No Compiler Needed)
 
-1. Download **`Dub-Synth-Windows-x64-VST3.zip`** from the **Releases** page and extract it.
-2. Copy the **`Dub Synth.vst3`** folder into your Windows VST3 directory:
+Each GitHub Release includes **both** the Windows and macOS packages:
+
+### Windows (64-bit VST3)
+1. Download **`Dub-Synth-v*-Windows-x64.zip`** from the **Releases** page and extract it.
+2. Copy **`VST3\Dub Synth.vst3`** into your Windows VST3 directory:
    ```text
    C:\Program Files\Common Files\VST3\Dub Synth.vst3
    ```
 3. Open your DAW and rescan your VST3 plugins.
 4. Load **Dub Synth** (Vendor: **Forgery**, Category: `Synth`) on any MIDI/instrument track.
+
+### macOS (Universal Apple Silicon & Intel, macOS 11.0+, VST3 + AU)
+1. Download **`Dub-Synth-v*-macOS-Universal.zip`** from the **Releases** page and extract it.
+2. Copy the plugin bundle(s) into your macOS Plug-Ins directories:
+   - **Audio Unit (AU)** (required for **Logic Pro** and **GarageBand**):
+     ```text
+     AU/Dub Synth.component  -->  /Library/Audio/Plug-Ins/Components/
+     ```
+   - **VST3** (Ableton Live, FL Studio, Reaper, Bitwig, Cubase, etc.):
+     ```text
+     VST3/Dub Synth.vst3     -->  /Library/Audio/Plug-Ins/VST3/
+     ```
+   *(You can also install per-user under `~/Library/Audio/Plug-Ins/` instead.)*
+3. **Remove macOS Gatekeeper quarantine** (these builds are ad-hoc signed rather than notarized with a paid Apple Developer ID). Open **Terminal** and run:
+   ```bash
+   xattr -cr "/Library/Audio/Plug-Ins/Components/Dub Synth.component" \
+             "/Library/Audio/Plug-Ins/VST3/Dub Synth.vst3"
+   ```
+   *(Or run `xattr -cr` on the unzipped folder before copying the files.)*
+4. Restart your DAW, rescan plugins, and load **Dub Synth** (Vendor: **Forgery**).
 
 ---
 
@@ -68,6 +93,7 @@ All **77 synth & FX parameters** (`81` total VST3 host parameters including Prog
 
 ## Building from Source
 
+### Windows x64 (VST3)
 Requires **Python 3.9+** (no Steinberg VST3 SDK download or Visual Studio installation required — `tools/build.py` automatically downloads `ziglang` into `.zigenv/` if `zig` is not already installed):
 
 ```powershell
@@ -75,3 +101,23 @@ python tools/build.py
 ```
 
 This compiles `build/Dub Synth.vst3`, verifies all VST3 interfaces, 81 parameters (`77` synth + `4` VST3), 6 factory programs, state serialization, audio rendering (`build/test_vst3.wav`), CPU% & GUI render benchmarks, refreshes `docs/gui_preview.png`, and packages `build/Dub-Synth-Windows-x64-VST3.zip`.
+
+### macOS Universal (`arm64` + `x86_64`, VST3 + AU)
+Requires **Xcode Command Line Tools** and **CMake 3.21+** (no Steinberg VST3 SDK or JUCE required):
+
+```bash
+cmake -B build-mac \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
+  -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
+cmake --build build-mac --config Release --parallel
+
+# Ad-hoc sign bundles
+codesign --force --deep --sign - "build-mac/Dub Synth.vst3"
+codesign --force --deep --sign - "build-mac/Dub Synth.component"
+
+# Validate VST3 & AU
+./build-mac/test_vst3_mac "build-mac/Dub Synth.vst3/Contents/MacOS/Dub Synth"
+cp -R "build-mac/Dub Synth.component" ~/Library/Audio/Plug-Ins/Components/
+auval -v aumu Dub1 Frgy
+```

@@ -1,4 +1,4 @@
-// DubSynthFL.cpp - VST3 Instrument Plugin Entry & Component/Controller for Windows x64.
+// DubSynthFL.cpp - VST3 Instrument Plugin Entry & Component/Controller (Windows x64 & macOS Universal).
 //
 // SPDX-License-Identifier: MIT
 //
@@ -41,6 +41,12 @@ public:
         saved_ = mxcsr;
         mxcsr |= 0x8040u; // FTZ | DAZ
         __asm__ __volatile__("ldmxcsr %0" : : "m"(mxcsr));
+#elif defined(__aarch64__)
+        uint64_t fpcr = 0;
+        __asm__ __volatile__("mrs %0, fpcr" : "=r"(fpcr));
+        saved64_ = fpcr;
+        fpcr |= (1ULL << 24); // FZ (Flush-to-Zero)
+        __asm__ __volatile__("msr fpcr, %0" : : "r"(fpcr));
 #endif
     }
     ~ScopedDenormalsOff()
@@ -48,10 +54,17 @@ public:
 #if defined(__SSE__) || defined(_M_X64) || defined(__x86_64__)
         uint32_t mxcsr = saved_;
         __asm__ __volatile__("ldmxcsr %0" : : "m"(mxcsr));
+#elif defined(__aarch64__)
+        uint64_t fpcr = saved64_;
+        __asm__ __volatile__("msr fpcr, %0" : : "r"(fpcr));
 #endif
     }
 private:
+#if defined(__aarch64__)
+    uint64_t saved64_ = 0;
+#else
     uint32_t saved_ = 0;
+#endif
 };
 
 class DubSynthVST3 final : public IComponent,
@@ -892,7 +905,7 @@ public:
     {
         if (index != 0 || !info) return kInvalidArgument;
         std::memset(info, 0, sizeof(PClassInfo));
-        const char cid[16] = VST3_COM_UID(kProcessorUID_1, kProcessorUID_2, kProcessorUID_3, kProcessorUID_4);
+        const char cid[16] = VST3_NATIVE_UID(kProcessorUID_1, kProcessorUID_2, kProcessorUID_3, kProcessorUID_4);
         std::memcpy(info->cid, cid, 16);
         info->cardinality = PClassInfo::kManyInstances;
         copyCString(info->category, PClassInfo::kCategorySize, "Audio Module Class");
@@ -904,7 +917,7 @@ public:
     {
         if (index != 0 || !info) return kInvalidArgument;
         std::memset(info, 0, sizeof(PClassInfo2));
-        const char cid[16] = VST3_COM_UID(kProcessorUID_1, kProcessorUID_2, kProcessorUID_3, kProcessorUID_4);
+        const char cid[16] = VST3_NATIVE_UID(kProcessorUID_1, kProcessorUID_2, kProcessorUID_3, kProcessorUID_4);
         std::memcpy(info->cid, cid, 16);
         info->cardinality = PClassInfo::kManyInstances;
         copyCString(info->category,      PClassInfo::kCategorySize,      "Audio Module Class");
@@ -921,7 +934,7 @@ public:
     {
         if (index != 0 || !info) return kInvalidArgument;
         std::memset(info, 0, sizeof(PClassInfoW));
-        const char cid[16] = VST3_COM_UID(kProcessorUID_1, kProcessorUID_2, kProcessorUID_3, kProcessorUID_4);
+        const char cid[16] = VST3_NATIVE_UID(kProcessorUID_1, kProcessorUID_2, kProcessorUID_3, kProcessorUID_4);
         std::memcpy(info->cid, cid, 16);
         info->cardinality = PClassInfo::kManyInstances;
         copyCString(info->category,      PClassInfo::kCategorySize,       "Audio Module Class");
@@ -964,6 +977,7 @@ VST3_EXPORT vst3::IPluginFactory* VST3_API GetPluginFactory()
     return &factory;
 }
 
+#if defined(_WIN32)
 VST3_EXPORT bool VST3_API InitDll()
 {
     return true;
@@ -973,5 +987,16 @@ VST3_EXPORT bool VST3_API ExitDll()
 {
     return true;
 }
+#elif defined(__APPLE__)
+VST3_EXPORT bool bundleEntry(void* /*bundleRef*/)
+{
+    return true;
+}
+
+VST3_EXPORT bool bundleExit(void)
+{
+    return true;
+}
+#endif
 
 } // extern "C"

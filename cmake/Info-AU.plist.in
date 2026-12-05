@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>English</string>
+    <key>CFBundleExecutable</key>
+    <string>Dub Synth</string>
+    <key>CFBundleIdentifier</key>
+    <string>@DUBSYNTH_AU_BUNDLE_ID@</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>Dub Synth</string>
+    <key>CFBundleDisplayName</key>
+    <string>Dub Synth</string>
+    <key>CFBundlePackageType</key>
+    <string>BNDL</string>
+    <key>CFBundleSignature</key>
+    <string>@PLUGIN_MANUFACTURER_CODE@</string>
+    <key>CFBundleShortVersionString</key>
+    <string>@PROJECT_VERSION@</string>
+    <key>CFBundleVersion</key>
+    <string>@PROJECT_VERSION@</string>
+    <key>CSResourcesFileMapped</key>
+    <true/>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSHumanReadableCopyright</key>
+    <string>Copyright (c) Forgery. MIT License.</string>
+    <key>AudioComponents</key>
+    <array>
+        <dict>
+            <key>description</key>
+            <string>Dub Synth (DUB-01) Dub Techno Chord Synthesizer</string>
+            <key>factoryFunction</key>
+            <string>DubSynthAUFactory</string>
+            <key>manufacturer</key>
+            <string>@PLUGIN_MANUFACTURER_CODE@</string>
+            <key>name</key>
+            <string>Forgery: Dub Synth</string>
+            <key>sandboxSafe</key>
+            <true/>
+            <key>subtype</key>
+            <string>@PLUGIN_CODE@</string>
+            <key>tags</key>
+            <array>
+                <string>Synthesizer</string>
+            </array>
+            <key>type</key>
+            <string>aumu</string>
+            <key>version</key>
+            <integer>65536</integer>
+        </dict>
+    </array>
+</dict>
+</plist>

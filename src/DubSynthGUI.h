@@ -1,4 +1,4 @@
-// DubSynthGUI.h - Native Win32 Desktop Hardware GUI for Dub Synth (DUB-01).
+// DubSynthGUI.h - Native Desktop Hardware GUI for Dub Synth (DUB-01) (Windows & macOS).
 //
 // SPDX-License-Identifier: MIT
 //
@@ -12,14 +12,16 @@
 #ifndef DUB_SYNTH_GUI_H
 #define DUB_SYNTH_GUI_H
 
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
+#if defined(_WIN32)
+  #ifndef WIN32_LEAN_AND_MEAN
+  #define WIN32_LEAN_AND_MEAN
+  #endif
+  #ifndef NOMINMAX
+  #define NOMINMAX
+  #endif
+  #include <windows.h>
+  #include <windowsx.h>
 #endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#include <windowsx.h>
 
 #include "vst3_abi.h"
 #include "DubSynthEngine.h"
@@ -34,6 +36,26 @@
 #include <vector>
 
 namespace dubsynth {
+
+#if defined(__APPLE__)
+class DubSynthPlugView;
+namespace mac_gui {
+struct Host;
+Host*     createHost(DubSynthPlugView* owner);
+void      destroyHost(Host* host);
+bool      attachToParent(Host* host, void* parentNSView, int w, int h);
+void*     createStandaloneView(Host* host, int w, int h);
+void      detach(Host* host);
+void      resizeView(Host* host, int w, int h);
+void      invalidate(Host* host);
+float     backingScale(Host* host);
+uint32_t* ensureBuffer(Host* host, int w, int h, float uiScale);
+void      releaseBuffer(Host* host);
+void      drawText(Host* host, const char* text, int px, int py, int pw, int ph,
+                   int fontId, uint32_t rgb24, uint32_t alignFlags);
+void      getScreenCursorPos(int& sx, int& sy);
+} // namespace mac_gui
+#endif
 
 class IGuiParameterBridge
 {
@@ -57,7 +79,9 @@ public:
     static constexpr int kMinHeight = 360;
     static constexpr int kMaxWidth  = 2360; // 200%
     static constexpr int kMaxHeight = 1440;
+#if defined(_WIN32)
     static constexpr UINT_PTR kTimerId = 0xD0B1;
+#endif
 
     explicit DubSynthPlugView(IGuiParameterBridge* bridge)
         : bridge_(bridge)
@@ -68,12 +92,22 @@ public:
             viewW_ = clamp(viewW_, kMinWidth, kMaxWidth);
             viewH_ = clamp(viewH_, kMinHeight, kMaxHeight);
         }
+#if defined(__APPLE__)
+        macHost_ = mac_gui::createHost(this);
+#endif
         buildWidgets();
     }
 
     virtual ~DubSynthPlugView()
     {
         destroyWindow();
+#if defined(__APPLE__)
+        if (macHost_)
+        {
+            mac_gui::destroyHost(macHost_);
+            macHost_ = nullptr;
+        }
+#endif
     }
 
     // --- FUnknown ---
@@ -106,8 +140,13 @@ public:
     // --- IPlugView ---
     vst3::tresult VST3_API isPlatformTypeSupported(vst3::FIDString type) override
     {
+#if defined(_WIN32)
         if (type && std::strcmp(type, "HWND") == 0)
             return vst3::kResultTrue;
+#elif defined(__APPLE__)
+        if (type && std::strcmp(type, "NSView") == 0)
+            return vst3::kResultTrue;
+#endif
         return vst3::kResultFalse;
     }
 
@@ -117,6 +156,7 @@ public:
             return vst3::kInvalidArgument;
 
         destroyWindow();
+#if defined(_WIN32)
         registerWindowClass();
 
         HWND parentHwnd = static_cast<HWND>(parent);
@@ -137,6 +177,16 @@ public:
         SetTimer(hwnd_, kTimerId, 33, nullptr); // ~30 FPS adaptive scope & meter refresh
         InvalidateRect(hwnd_, nullptr, FALSE);
         return vst3::kResultOk;
+#elif defined(__APPLE__)
+        if (!macHost_) macHost_ = mac_gui::createHost(this);
+        if (!mac_gui::attachToParent(macHost_, parent, viewW_, viewH_))
+            return vst3::kInternalError;
+        ensureDIB();
+        invalidateView();
+        return vst3::kResultOk;
+#else
+        return vst3::kNotImplemented;
+#endif
     }
 
     vst3::tresult VST3_API removed() override
@@ -183,11 +233,19 @@ public:
         viewW_ = w;
         viewH_ = h;
         if (bridge_) bridge_->setViewSize(viewW_, viewH_);
+#if defined(_WIN32)
         if (hwnd_)
         {
             SetWindowPos(hwnd_, nullptr, 0, 0, viewW_, viewH_, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
             InvalidateRect(hwnd_, nullptr, FALSE);
         }
+#elif defined(__APPLE__)
+        if (macHost_)
+        {
+            mac_gui::resizeView(macHost_, viewW_, viewH_);
+            invalidateView();
+        }
+#endif
         return vst3::kResultOk;
     }
 
@@ -240,6 +298,80 @@ public:
         return pixels_;
     }
 
+#if defined(__APPLE__)
+    // Entry points used by the Cocoa NSView host (both VST3 and AU)
+    void* createStandaloneNSView()
+    {
+        if (!macHost_) macHost_ = mac_gui::createHost(this);
+        void* v = mac_gui::createStandaloneView(macHost_, viewW_, viewH_);
+        ensureDIB();
+        return v;
+    }
+
+    void handlePlatformPaint()
+    {
+        ensureDIB();
+        renderFrame();
+    }
+
+    void handlePlatformTimer()
+    {
+        if (!bridge_) return;
+        const DubSynthEngine& eng = bridge_->engine();
+        const bool hotMeters = (eng.peakL() > 1e-4f || eng.peakR() > 1e-4f || eng.isAudioActive());
+        const uint64_t h = computeVisualHash(eng);
+        if (hotMeters || h != lastVisualHash_)
+            invalidateView();
+    }
+
+    void handlePlatformResize(int nw, int nh)
+    {
+        if (nw <= 0 || nh <= 0) return;
+        const int cw = clamp(nw, kMinWidth,  kMaxWidth);
+        const int ch = clamp(nh, kMinHeight, kMaxHeight);
+        if (cw != viewW_ || ch != viewH_)
+        {
+            viewW_ = cw;
+            viewH_ = ch;
+            if (bridge_) bridge_->setViewSize(cw, ch);
+        }
+        invalidateView();
+    }
+
+    void handlePlatformMouseDown(int clientX, int clientY, bool rightButton, bool doubleClick)
+    {
+        onMouseDown(toLogicalX(clientX), toLogicalY(clientY), rightButton, doubleClick);
+    }
+
+    void handlePlatformMouseMove(int clientX, int clientY, bool fineMod)
+    {
+        onMouseMove(toLogicalX(clientX), toLogicalY(clientY), fineMod);
+    }
+
+    void handlePlatformMouseUp()
+    {
+        onMouseUp();
+    }
+
+    void handlePlatformWheel(int clientX, int clientY, float wheelDelta)
+    {
+        const int hit = hitTestWidget(toLogicalX(clientX), toLogicalY(clientY));
+        if (hit >= 0)
+            handleWheelOnWidget(widgets_[(size_t)hit], wheelDelta);
+    }
+
+    bool isClientPointInResizeGrip(int clientX, int clientY) const
+    {
+        return draggingResize_ || isInResizeGrip(toLogicalX(clientX), toLogicalY(clientY));
+    }
+
+    int viewWidth() const  { return viewW_; }
+    int viewHeight() const { return viewH_; }
+    int backbufferWidth() const  { return dibW_; }
+    int backbufferHeight() const { return dibH_; }
+    const uint32_t* backbufferPixels() const { return pixels_; }
+#endif
+
 private:
     enum class WidgetKind
     {
@@ -273,17 +405,35 @@ private:
         std::vector<std::string> items;
     };
 
+#if defined(_WIN32)
     static constexpr const wchar_t* kWindowClassName = L"ForgeryDubSynthVST3ViewWndClass";
+    using GuiFontHandle = HFONT;
+    using GuiColor      = COLORREF;
+    using GuiAlignFlags = UINT;
+#else
+    using GuiFontHandle = int;
+    using GuiColor      = uint32_t;
+    using GuiAlignFlags = uint32_t;
+    static constexpr uint32_t DT_LEFT       = 0x0000;
+    static constexpr uint32_t DT_CENTER     = 0x0001;
+    static constexpr uint32_t DT_RIGHT      = 0x0002;
+    static constexpr uint32_t DT_VCENTER    = 0x0004;
+    static constexpr uint32_t DT_SINGLELINE = 0x0020;
+#endif
 
-    // --- Color Helpers (0x00RRGGBB in top-down 32-bit DIB) ---
+    // --- Color Helpers (0x00RRGGBB in top-down 32-bit DIB / BGRA little-endian) ---
     static constexpr uint32_t rgb(uint8_t r, uint8_t g, uint8_t b)
     {
         return (0xFFu << 24) | (uint32_t(r) << 16) | (uint32_t(g) << 8) | uint32_t(b);
     }
 
-    static constexpr COLORREF cref(uint8_t r, uint8_t g, uint8_t b)
+    static constexpr GuiColor cref(uint8_t r, uint8_t g, uint8_t b)
     {
+#if defined(_WIN32)
         return RGB(r, g, b);
+#else
+        return (uint32_t(r) << 16) | (uint32_t(g) << 8) | uint32_t(b);
+#endif
     }
 
     static uint32_t blendColor(uint32_t dst, uint8_t r, uint8_t g, uint8_t b, float alpha)
@@ -648,9 +798,46 @@ private:
         addHFader(kStage5Gain, 592 + 576 - 72, 476 + 6, 48, 14, "LVL");
     }
 
-    // --- DIB & Font Management ---
+    // --- Platform-neutral View Helpers ---
+    void invalidateView()
+    {
+#if defined(_WIN32)
+        if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+#elif defined(__APPLE__)
+        if (macHost_) mac_gui::invalidate(macHost_);
+#endif
+    }
+
+    void setMouseCapture(bool capture)
+    {
+#if defined(_WIN32)
+        if (!hwnd_) return;
+        if (capture) SetCapture(hwnd_);
+        else         ReleaseCapture();
+#else
+        (void)capture;
+#endif
+    }
+
+    static void getScreenCursorPos(int& sx, int& sy)
+    {
+#if defined(_WIN32)
+        POINT pt{};
+        GetCursorPos(&pt);
+        sx = (int)pt.x;
+        sy = (int)pt.y;
+#elif defined(__APPLE__)
+        mac_gui::getScreenCursorPos(sx, sy);
+#else
+        sx = 0;
+        sy = 0;
+#endif
+    }
+
+    // --- DIB / Backbuffer & Font Management ---
     void releaseDIBAndFonts()
     {
+#if defined(_WIN32)
         if (memDC_)
         {
             if (oldBmp_) SelectObject(memDC_, oldBmp_);
@@ -661,20 +848,25 @@ private:
             pixels_ = nullptr;
             oldBmp_ = nullptr;
         }
-        dibW_ = 0;
-        dibH_ = 0;
-        bgPixels_.clear();
-        bgReady_ = false;
         auto delFont = [](HFONT& f) { if (f) { DeleteObject(f); f = nullptr; } };
         delFont(fontBrand_);
         delFont(fontPanel_);
         delFont(fontLabel_);
         delFont(fontValue_);
         delFont(fontSmall_);
+#elif defined(__APPLE__)
+        if (macHost_) mac_gui::releaseBuffer(macHost_);
+        pixels_ = nullptr;
+#endif
+        dibW_ = 0;
+        dibH_ = 0;
+        bgPixels_.clear();
+        bgReady_ = false;
     }
 
     void ensureDIB()
     {
+#if defined(_WIN32)
         const int targetW = std::max((int)kWidth,  clamp(viewW_, kMinWidth,  kMaxWidth));
         const int targetH = std::max((int)kHeight, clamp(viewH_, kMinHeight, kMaxHeight));
         if (memDC_ && dib_ && pixels_ && dibW_ == targetW && dibH_ == targetH) return;
@@ -710,10 +902,26 @@ private:
         fontSmall_  = CreateFontA(-std::max(7, (int)std::lround(10.0f * sc)), 0, 0, 0, FW_NORMAL,   FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, "Segoe UI");
 
         buildStaticBackground();
+#elif defined(__APPLE__)
+        const float bScale = macHost_ ? clamp(mac_gui::backingScale(macHost_), 1.0f, 2.0f) : 1.0f;
+        const int scaledW = (int)std::lround((float)clamp(viewW_, kMinWidth,  kMaxWidth)  * bScale);
+        const int scaledH = (int)std::lround((float)clamp(viewH_, kMinHeight, kMaxHeight) * bScale);
+        const int targetW = clamp(std::max((int)kWidth,  scaledW), (int)kWidth,  kMaxWidth * 2);
+        const int targetH = clamp(std::max((int)kHeight, scaledH), (int)kHeight, kMaxHeight * 2);
+        if (pixels_ && dibW_ == targetW && dibH_ == targetH) return;
+
+        releaseDIBAndFonts();
+        dibW_ = targetW;
+        dibH_ = targetH;
+        if (macHost_)
+            pixels_ = mac_gui::ensureBuffer(macHost_, dibW_, dibH_, uiScale());
+        buildStaticBackground();
+#endif
     }
 
     void destroyWindow()
     {
+#if defined(_WIN32)
         if (hwnd_)
         {
             KillTimer(hwnd_, kTimerId);
@@ -721,16 +929,30 @@ private:
             DestroyWindow(hwnd_);
             hwnd_ = nullptr;
         }
+#elif defined(__APPLE__)
+        if (bridge_) bridge_->engine().setAuditionNote(-1);
+        if (macHost_) mac_gui::detach(macHost_);
+#endif
         releaseDIBAndFonts();
     }
 
-    void drawText(const char* text, int x, int y, int w, int h, HFONT font, COLORREF color, UINT align = DT_CENTER | DT_VCENTER | DT_SINGLELINE)
+    void drawText(const char* text, int x, int y, int w, int h, GuiFontHandle font, GuiColor color, GuiAlignFlags align = DT_CENTER | DT_VCENTER | DT_SINGLELINE)
     {
-        if (!memDC_ || !text || !text[0]) return;
+        if (!text || !text[0]) return;
+#if defined(_WIN32)
+        if (!memDC_) return;
         SelectObject(memDC_, font);
         SetTextColor(memDC_, color);
         RECT rc{sx((float)x), sy((float)y), sx((float)(x + w)), sy((float)(y + h))};
         DrawTextA(memDC_, text, -1, &rc, align | DT_NOPREFIX);
+#elif defined(__APPLE__)
+        if (!macHost_ || !pixels_) return;
+        const int px = sx((float)x);
+        const int py = sy((float)y);
+        const int pw = sx((float)(x + w)) - px;
+        const int ph = sy((float)(y + h)) - py;
+        mac_gui::drawText(macHost_, text, px, py, pw, ph, font, color, align);
+#endif
     }
 
     void drawStageLed(int x, int y, float peak)
@@ -999,7 +1221,7 @@ private:
         const std::string valStr = eng.param(w.paramIdx).displayWithUnit(plain);
 
         // Title above
-        const COLORREF titleCol = (isHovered || isActive) ? cref(255, 196, 92) : cref(232, 229, 222);
+        const GuiColor titleCol = (isHovered || isActive) ? cref(255, 196, 92) : cref(232, 229, 222);
         drawText(w.label.c_str(), w.cx - 42, w.cy - w.radius - 19, 84, 14, fontLabel_, titleCol);
 
         // Outer ring, smooth anti-aliased value arc, & metallic cap body
@@ -1073,7 +1295,7 @@ private:
         const float plain = eng.get(w.paramIdx);
         const std::string valStr = eng.param(w.paramIdx).displayWithUnit(plain);
 
-        const COLORREF titleCol = (isHovered || isActive) ? cref(255, 196, 92) : cref(228, 224, 218);
+        const GuiColor titleCol = (isHovered || isActive) ? cref(255, 196, 92) : cref(228, 224, 218);
         drawText(w.label.c_str(), w.cx - 21, w.y - 16, 42, 13, fontLabel_, titleCol);
 
         // Track slot
@@ -1338,7 +1560,9 @@ private:
         drawText("FILTER ADSR (1ms - 8s)", 186, 502, 160, 14, fontSmall_, cref(198, 160, 96));
 
         drawResizeGrip();
+#if defined(_WIN32)
         GdiFlush();
+#endif
 
         const size_t nPix = (size_t)dibW_ * (size_t)dibH_;
         bgPixels_.resize(nPix);
@@ -1562,7 +1786,7 @@ private:
             setParamNormFromGui(w.paramIdx, curNorm + wheelDelta * 0.04f);
         }
         bridge_->endEditParam((vst3::ParamID)w.paramIdx);
-        if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+        invalidateView();
     }
 
     void onMouseDown(int mx, int my, bool rightButton, bool doubleClick)
@@ -1590,7 +1814,7 @@ private:
                         const int pct = kZoomPcts[clamp(idx, 0, 7)];
                         popup_.active = false;
                         requestResize((kWidth * pct) / 100, (kHeight * pct) / 100);
-                        if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+                        invalidateView();
                         return;
                     }
                     else if (popup_.paramIdx == -2)
@@ -1607,7 +1831,7 @@ private:
                 }
             }
             popup_.active = false;
-            if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+            invalidateView();
             return;
         }
 
@@ -1617,20 +1841,20 @@ private:
             if (rightButton)
             {
                 openPopupForChoice(-3, kWidth - 144, kHeight, 132);
-                if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+                invalidateView();
                 return;
             }
             if (doubleClick)
             {
                 requestResize(kWidth, kHeight);
-                if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+                invalidateView();
                 return;
             }
             draggingResize_ = true;
-            GetCursorPos(&resizeStartScreenPt_);
+            getScreenCursorPos(resizeStartScreenX_, resizeStartScreenY_);
             resizeStartW_ = viewW_;
             resizeStartH_ = viewH_;
-            if (hwnd_) SetCapture(hwnd_);
+            setMouseCapture(true);
             return;
         }
 
@@ -1639,20 +1863,20 @@ private:
         {
             const int next = (eng.currentProgram() + eng.numPrograms() - 1) % eng.numPrograms();
             bridge_->selectPresetFromGui(next);
-            if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+            invalidateView();
             return;
         }
         if (ptInRect(mx, my, 686, 18, 28, 32)) // Next Preset
         {
             const int next = (eng.currentProgram() + 1) % eng.numPrograms();
             bridge_->selectPresetFromGui(next);
-            if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+            invalidateView();
             return;
         }
         if (ptInRect(mx, my, 466, 18, 216, 32)) // Preset Dropdown
         {
             openPopupForChoice(-2, 466, 52, 216);
-            if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+            invalidateView();
             return;
         }
 
@@ -1669,9 +1893,9 @@ private:
                 auditionLatched_ = false;
                 auditionHolding_ = true;
                 eng.setAuditionNote(60);
-                if (hwnd_) SetCapture(hwnd_);
+                setMouseCapture(true);
             }
-            if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+            invalidateView();
             return;
         }
         if (ptInRect(mx, my, 854, 18, 54, 32))
@@ -1680,7 +1904,7 @@ private:
             auditionHolding_ = false;
             eng.setAuditionNote(-1);
             eng.requestPanic();
-            if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+            invalidateView();
             return;
         }
 
@@ -1688,7 +1912,7 @@ private:
         if (ptInRect(mx, my, 488, 94, 318, 124)) // Left Scope -> Morph (X) & FM (Y)
         {
             draggingScope_ = 1;
-            if (hwnd_) SetCapture(hwnd_);
+            setMouseCapture(true);
             bridge_->beginEditParam(kOscWave);
             bridge_->beginEditParam(kFmAmount);
             onMouseMove(mx, my, false);
@@ -1697,7 +1921,7 @@ private:
         if (ptInRect(mx, my, 838, 94, 318, 124)) // Right Scope -> WS Drive (X) & WS Bias (Y)
         {
             draggingScope_ = 2;
-            if (hwnd_) SetCapture(hwnd_);
+            setMouseCapture(true);
             bridge_->beginEditParam(kWsDrive);
             bridge_->beginEditParam(kWsBias);
             onMouseMove(mx, my, false);
@@ -1706,7 +1930,7 @@ private:
         if (ptInRect(mx, my, 1064, 368, 94, 86)) // Filter Graph -> LP Cutoff (X) & LP Reso (Y)
         {
             draggingScope_ = 3;
-            if (hwnd_) SetCapture(hwnd_);
+            setMouseCapture(true);
             bridge_->beginEditParam(kCutoff);
             bridge_->beginEditParam(kResonance);
             onMouseMove(mx, my, false);
@@ -1734,14 +1958,14 @@ private:
                 setParamNormFromGui(w.paramIdx, pr.toNormalised((float)next));
                 bridge_->endEditParam((vst3::ParamID)w.paramIdx);
             }
-            if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+            invalidateView();
             return;
         }
 
         if (rightButton || doubleClick)
         {
             resetParamToDefault(w.paramIdx);
-            if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+            invalidateView();
             return;
         }
 
@@ -1753,7 +1977,7 @@ private:
             bridge_->beginEditParam((vst3::ParamID)w.paramIdx);
             setParamNormFromGui(w.paramIdx, pr.toNormalised((float)seg));
             bridge_->endEditParam((vst3::ParamID)w.paramIdx);
-            if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+            invalidateView();
             return;
         }
 
@@ -1781,7 +2005,7 @@ private:
             {
                 openPopupForChoice(w.paramIdx, w.x, w.y + w.h + 2, w.w);
             }
-            if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+            invalidateView();
             return;
         }
 
@@ -1791,8 +2015,8 @@ private:
         dragStartY_     = my;
         dragStartNorm_  = eng.getNormalised(w.paramIdx);
         bridge_->beginEditParam((vst3::ParamID)w.paramIdx);
-        if (hwnd_) SetCapture(hwnd_);
-        if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+        setMouseCapture(true);
+        invalidateView();
     }
 
     void onMouseMove(int mx, int my, bool shiftDown)
@@ -1801,12 +2025,12 @@ private:
 
         if (draggingResize_)
         {
-            POINT pt{};
-            GetCursorPos(&pt);
-            const int reqW = resizeStartW_ + (int)(pt.x - resizeStartScreenPt_.x);
-            const int reqH = resizeStartH_ + (int)(pt.y - resizeStartScreenPt_.y);
+            int curSX = 0, curSY = 0;
+            getScreenCursorPos(curSX, curSY);
+            const int reqW = resizeStartW_ + (curSX - resizeStartScreenX_);
+            const int reqH = resizeStartH_ + (curSY - resizeStartScreenY_);
             requestResize(reqW, reqH);
-            if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+            invalidateView();
             return;
         }
 
@@ -1827,7 +2051,7 @@ private:
             if (hov != popup_.hoveredItem)
             {
                 popup_.hoveredItem = hov;
-                if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+                invalidateView();
             }
             return;
         }
@@ -1838,7 +2062,7 @@ private:
             const float ny = clamp(1.0f - (float)(my - 104) / 104.0f, 0.0f, 1.0f);
             setParamNormFromGui(kOscWave, nx);
             setParamNormFromGui(kFmAmount, ny);
-            if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+            invalidateView();
             return;
         }
         if (draggingScope_ == 2)
@@ -1847,7 +2071,7 @@ private:
             const float ny = clamp(1.0f - (float)(my - 104) / 104.0f, 0.0f, 1.0f);
             setParamNormFromGui(kWsDrive, nx);
             setParamNormFromGui(kWsBias, ny);
-            if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+            invalidateView();
             return;
         }
         if (draggingScope_ == 3)
@@ -1856,7 +2080,7 @@ private:
             const float ny = clamp(1.0f - (float)(my - 374) / 74.0f, 0.0f, 1.0f);
             setParamNormFromGui(kCutoff, nx);
             setParamNormFromGui(kResonance, ny);
-            if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+            invalidateView();
             return;
         }
 
@@ -1879,7 +2103,7 @@ private:
             dragStartX_ = mx;
             dragStartY_ = my;
             dragStartNorm_ = nextNorm;
-            if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+            invalidateView();
             return;
         }
 
@@ -1887,7 +2111,7 @@ private:
         if (hit != hoveredWidget_)
         {
             hoveredWidget_ = hit;
-            if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+            invalidateView();
         }
     }
 
@@ -1896,15 +2120,15 @@ private:
         if (draggingResize_)
         {
             draggingResize_ = false;
-            if (hwnd_) ReleaseCapture();
-            if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+            setMouseCapture(false);
+            invalidateView();
         }
         if (auditionHolding_)
         {
             auditionHolding_ = false;
             if (bridge_ && !auditionLatched_) bridge_->engine().setAuditionNote(-1);
-            if (hwnd_) ReleaseCapture();
-            if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+            setMouseCapture(false);
+            invalidateView();
         }
         if (draggingScope_ != 0)
         {
@@ -1915,19 +2139,20 @@ private:
                 if (draggingScope_ == 3) { bridge_->endEditParam(kCutoff);  bridge_->endEditParam(kResonance); }
             }
             draggingScope_ = 0;
-            if (hwnd_) ReleaseCapture();
-            if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+            setMouseCapture(false);
+            invalidateView();
         }
         if (draggingWidget_ >= 0 && draggingWidget_ < (int)widgets_.size())
         {
             const int pIdx = widgets_[(size_t)draggingWidget_].paramIdx;
             draggingWidget_ = -1;
             if (bridge_) bridge_->endEditParam((vst3::ParamID)pIdx);
-            if (hwnd_) ReleaseCapture();
-            if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+            setMouseCapture(false);
+            invalidateView();
         }
     }
 
+#if defined(_WIN32)
     // --- Win32 Window Class & Proc ---
     static void registerWindowClass()
     {
@@ -2087,17 +2312,24 @@ private:
         }
         return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
+#endif // _WIN32
 
     std::atomic<vst3::uint32> refCount_{1};
     IGuiParameterBridge* bridge_ = nullptr;
     vst3::IPlugFrame* plugFrame_ = nullptr;
+#if defined(_WIN32)
     HWND hwnd_ = nullptr;
+#elif defined(__APPLE__)
+    mac_gui::Host* macHost_ = nullptr;
+#endif
     int viewW_ = kWidth;
     int viewH_ = kHeight;
 
+#if defined(_WIN32)
     HDC memDC_ = nullptr;
     HBITMAP dib_ = nullptr;
     HGDIOBJ oldBmp_ = nullptr;
+#endif
     uint32_t* pixels_ = nullptr;
     int dibW_ = 0;
     int dibH_ = 0;
@@ -2105,11 +2337,19 @@ private:
     bool bgReady_ = false;
     uint64_t lastVisualHash_ = 0;
 
+#if defined(_WIN32)
     HFONT fontBrand_ = nullptr;
     HFONT fontPanel_ = nullptr;
     HFONT fontLabel_ = nullptr;
     HFONT fontValue_ = nullptr;
     HFONT fontSmall_ = nullptr;
+#else
+    GuiFontHandle fontBrand_ = 0;
+    GuiFontHandle fontPanel_ = 1;
+    GuiFontHandle fontLabel_ = 2;
+    GuiFontHandle fontValue_ = 3;
+    GuiFontHandle fontSmall_ = 4;
+#endif
 
     std::vector<Widget> widgets_;
     int hoveredWidget_  = -1;
@@ -2122,7 +2362,8 @@ private:
     bool auditionHolding_ = false;
     bool auditionLatched_ = false;
     bool draggingResize_  = false;
-    POINT resizeStartScreenPt_{0, 0};
+    int resizeStartScreenX_ = 0;
+    int resizeStartScreenY_ = 0;
     int resizeStartW_ = kWidth;
     int resizeStartH_ = kHeight;
     PopupMenuState popup_;

@@ -1,0 +1,209 @@
+name: Build & Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Windows (x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine version label
+        id: version
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -like "refs/tags/*") {
+            $ver = $env:GITHUB_REF_NAME
+          } else {
+            $ver = "dev-" + $env:GITHUB_SHA.Substring(0, 7)
+          }
+          "version=$ver" >> $env:GITHUB_OUTPUT
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Build & Validate Windows VST3
+        run: python tools/build.py
+
+      - name: Package Windows release
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.version.outputs.version }}"
+          $pkgName = "Dub-Synth-$ver-Windows-x64"
+          $stage = "dist\$pkgName"
+
+          New-Item -ItemType Directory -Force -Path "$stage\VST3" | Out-Null
+          Copy-Item -Recurse "build\Dub Synth.vst3" "$stage\VST3\"
+          Copy-Item "README.md" "$stage\"
+
+          @"
+          Dub Synth (DUB-01) — Windows x64 VST3 Installation
+          ==================================================
+
+          1. Copy "VST3\Dub Synth.vst3" into your Windows VST3 directory:
+               C:\Program Files\Common Files\VST3\
+
+          2. Open your DAW, rescan VST3 plugins, and load "Dub Synth"
+             (Vendor: Forgery, Category: Synth).
+
+          3. Tips:
+             - Right-click or double-click any knob/fader to reset to default.
+             - Hold Shift while dragging for fine adjustment.
+             - Left-click "AUDITION CHORD" to preview, or right-click to latch/hold.
+             - Drag the bottom-right corner grip to resize (right-click for zoom presets,
+               double-click to reset to 100%).
+          "@ | Set-Content -Path "$stage\INSTALL-Windows.txt" -Encoding UTF8
+
+          Compress-Archive -Path $stage -DestinationPath "dist\$pkgName.zip" -Force
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dub-synth-windows-x64
+          path: dist/*.zip
+          if-no-files-found: error
+
+  build-macos:
+    name: macOS (Universal arm64 + x86_64)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine version label
+        id: version
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            echo "version=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=dev-${GITHUB_SHA:0:7}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Configure CMake
+        run: cmake -S . -B build-mac -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
+
+      - name: Build Release
+        run: cmake --build build-mac --config Release --parallel $(sysctl -n hw.ncpu)
+
+      - name: Verify Universal Binaries
+        run: |
+          lipo -info "build-mac/Dub Synth.vst3/Contents/MacOS/Dub Synth"
+          lipo -info "build-mac/Dub Synth.component/Contents/MacOS/Dub Synth"
+
+      - name: Ad-Hoc Sign & Validate VST3 + AU
+        run: |
+          codesign --force --deep --sign - "build-mac/Dub Synth.vst3"
+          codesign --force --deep --sign - "build-mac/Dub Synth.component"
+          ./build-mac/test_vst3_mac "build-mac/Dub Synth.vst3/Contents/MacOS/Dub Synth"
+
+          mkdir -p "$HOME/Library/Audio/Plug-Ins/Components"
+          rm -rf "$HOME/Library/Audio/Plug-Ins/Components/Dub Synth.component"
+          cp -R "build-mac/Dub Synth.component" "$HOME/Library/Audio/Plug-Ins/Components/"
+          auval -v aumu Dub1 Frgy
+
+      - name: Stage, Ad-Hoc Sign, and Package macOS release
+        run: |
+          VER="${{ steps.version.outputs.version }}"
+          PKG_NAME="Dub-Synth-${VER}-macOS-Universal"
+          STAGE="dist/${PKG_NAME}"
+
+          mkdir -p "${STAGE}/AU" "${STAGE}/VST3"
+
+          cp -R "build-mac/Dub Synth.component" "${STAGE}/AU/"
+          cp -R "build-mac/Dub Synth.vst3"      "${STAGE}/VST3/"
+          cp "README.md" "${STAGE}/"
+
+          for bundle in \
+            "${STAGE}/AU/Dub Synth.component" \
+            "${STAGE}/VST3/Dub Synth.vst3"; do
+            codesign --force --deep --sign - "$bundle"
+          done
+
+          cat << 'EOF' > "${STAGE}/INSTALL-macOS.txt"
+          DUB SYNTH // DUB-01 — macOS Installation (Universal: Apple Silicon & Intel)
+
+          1. Copy the plugin bundles into your system (or ~/Library) plugin folders:
+             - AU (Logic Pro / GarageBand):
+                 Copy AU/Dub Synth.component  -->  /Library/Audio/Plug-Ins/Components/
+             - VST3:
+                 Copy VST3/Dub Synth.vst3     -->  /Library/Audio/Plug-Ins/VST3/
+
+          2. Gatekeeper Note (Ad-Hoc Signed Build):
+             Because this release is ad-hoc signed rather than Apple-notarized, macOS
+             may quarantine downloaded bundles. Before scanning in your DAW, run:
+
+               xattr -cr "/Library/Audio/Plug-Ins/Components/Dub Synth.component" \
+                         "/Library/Audio/Plug-Ins/VST3/Dub Synth.vst3"
+
+             (Or run `xattr -cr` on the unzipped folder before copying the files.)
+
+          3. Rescan plugins in your DAW and load "Dub Synth" (Vendor: Forgery).
+          EOF
+
+          ditto -c -k --sequesterRsrc --keepParent "${STAGE}" "dist/${PKG_NAME}.zip"
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dub-synth-macos-universal
+          path: dist/*.zip
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          cat << 'EOF' > release-notes.md
+          ## Dub Synth (`DUB-01`) — Windows & macOS Release
+
+          ### Windows (x64 VST3)
+          1. Download **`Dub-Synth-*-Windows-x64.zip`** and extract it.
+          2. Copy **`VST3\Dub Synth.vst3`** into `C:\Program Files\Common Files\VST3\`.
+          3. Rescan VST3 plugins in your DAW and load **Dub Synth** (Vendor: **Forgery**).
+
+          ### macOS (Universal Apple Silicon + Intel, macOS 11.0+, VST3 + AU)
+          1. Download **`Dub-Synth-*-macOS-Universal.zip`** and extract it.
+          2. Copy the bundles into your Plug-Ins folders:
+             - **AU (Logic Pro / GarageBand):** `AU/Dub Synth.component` → `/Library/Audio/Plug-Ins/Components/` (or `~/Library/Audio/Plug-Ins/Components/`)
+             - **VST3:** `VST3/Dub Synth.vst3` → `/Library/Audio/Plug-Ins/VST3/` (or `~/Library/Audio/Plug-Ins/VST3/`)
+          3. Because this release is ad-hoc signed rather than Apple-notarized, clear the macOS Gatekeeper quarantine flag in **Terminal** before scanning:
+             ```bash
+             xattr -cr "/Library/Audio/Plug-Ins/Components/Dub Synth.component" \
+                       "/Library/Audio/Plug-Ins/VST3/Dub Synth.vst3"
+             ```
+             *(Or run `xattr -cr` on the unzipped folder before copying the files.)*
+          4. Restart your DAW, rescan plugins, and load **Dub Synth** (Vendor: **Forgery**).
+          EOF
+
+          if gh release view "$TAG" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "$TAG" artifacts/*.zip --repo "${GITHUB_REPOSITORY}" --clobber
+          else
+            gh release create "$TAG" artifacts/*.zip \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "Dub Synth ${TAG}" \
+              --notes-file release-notes.md
+          fi

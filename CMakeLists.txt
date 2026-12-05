@@ -33,6 +33,9 @@ if(APPLE)
         -Wall -Wextra -Wno-pragma-pack -fvisibility=hidden
     )
 
+    # Pre-generate 8-byte PkgInfo file to avoid shell-quoting issues with spaces in bundle names
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/PkgInfo" "BNDL${PLUGIN_MANUFACTURER_CODE}")
+
     # -----------------------------------------------------------------------
     # 1. macOS Universal VST3 Bundle: Dub Synth.vst3
     # -----------------------------------------------------------------------
@@ -65,7 +68,9 @@ if(APPLE)
         XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER "${DUBSYNTH_VST3_BUNDLE_ID}"
     )
     add_custom_command(TARGET DubSynth_VST3 POST_BUILD
-        COMMAND /bin/sh -c "printf 'BNDL${PLUGIN_MANUFACTURER_CODE}' > \"$<TARGET_BUNDLE_CONTENT_DIR:DubSynth_VST3>/PkgInfo\""
+        COMMAND ${CMAKE_COMMAND} -E copy
+            "${CMAKE_CURRENT_BINARY_DIR}/PkgInfo"
+            "$<TARGET_BUNDLE_CONTENT_DIR:DubSynth_VST3>/PkgInfo"
         COMMENT "Writing PkgInfo for Dub Synth.vst3"
     )
 
@@ -105,7 +110,9 @@ if(APPLE)
         XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER "${DUBSYNTH_AU_BUNDLE_ID}"
     )
     add_custom_command(TARGET DubSynth_AU POST_BUILD
-        COMMAND /bin/sh -c "printf 'BNDL${PLUGIN_MANUFACTURER_CODE}' > \"$<TARGET_BUNDLE_CONTENT_DIR:DubSynth_AU>/PkgInfo\""
+        COMMAND ${CMAKE_COMMAND} -E copy
+            "${CMAKE_CURRENT_BINARY_DIR}/PkgInfo"
+            "$<TARGET_BUNDLE_CONTENT_DIR:DubSynth_AU>/PkgInfo"
         COMMENT "Writing PkgInfo for Dub Synth.component"
     )
 

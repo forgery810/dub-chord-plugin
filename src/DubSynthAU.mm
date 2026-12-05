@@ -7,6 +7,7 @@
 // Shares 100% of DubSynthEngine and DubSynthGUI (Cocoa NSView) with the VST3 build.
 
 #import <AudioToolbox/AudioToolbox.h>
+#import <AudioToolbox/AudioUnitUtilities.h>
 #import <AudioUnit/AUCocoaUIView.h>
 #import <Cocoa/Cocoa.h>
 #import <CoreFoundation/CoreFoundation.h>
@@ -109,7 +110,7 @@ public:
 
         scratchL_.resize(maxFrames_, 0.0f);
         scratchR_.resize(maxFrames_, 0.0f);
-        engine_.prepare(streamFormat_.mSampleRate, (int)maxFrames_);
+        engine_.prepare(streamFormat_.mSampleRate);
 
         const int nProg = engine_.numPrograms();
         presets_.resize((size_t)nProg);
@@ -172,7 +173,7 @@ public:
     {
         scratchL_.assign(maxFrames_, 0.0f);
         scratchR_.assign(maxFrames_, 0.0f);
-        engine_.prepare(streamFormat_.mSampleRate, (int)maxFrames_);
+        engine_.prepare(streamFormat_.mSampleRate);
         initialized_ = true;
         return noErr;
     }
@@ -530,11 +531,12 @@ public:
                 CFDictionarySetValue(dict, CFSTR(kAUPresetNameKey), pName);
                 CFRelease(pName);
 
-                const std::string stateStr = engine_.serializeState();
+                std::vector<uint8_t> stateBytes;
+                engine_.saveState(stateBytes);
                 CFDataRef stateData = CFDataCreate(
                     kCFAllocatorDefault,
-                    reinterpret_cast<const UInt8*>(stateStr.data()),
-                    (CFIndex)stateStr.size());
+                    stateBytes.data(),
+                    (CFIndex)stateBytes.size());
                 CFDictionarySetValue(dict, CFSTR("dubsynth-state"), stateData);
                 CFRelease(stateData);
 
@@ -655,10 +657,10 @@ public:
                 CFDataRef stateData = static_cast<CFDataRef>(CFDictionaryGetValue(dict, CFSTR("dubsynth-state")));
                 if (stateData && CFGetTypeID(stateData) == CFDataGetTypeID())
                 {
-                    const char* bytes = reinterpret_cast<const char*>(CFDataGetBytePtr(stateData));
+                    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(CFDataGetBytePtr(stateData));
                     const CFIndex len = CFDataGetLength(stateData);
                     if (bytes && len > 0)
-                        engine_.deserializeState(std::string(bytes, (size_t)len));
+                        engine_.loadState(bytes, (size_t)len);
                 }
                 notifyPropertyChanged(propId, scope, elem);
                 return noErr;
@@ -768,67 +770,58 @@ public:
     }
 
     // --- MIDI ---
-    OSStatus midiEvent(UInt32 status, UInt32 data1, UInt32 data2, UInt32 /*offsetSampleFrame*/)
+    OSStatus midiEvent(UInt32 status, UInt32 data1, UInt32 data2, UInt32 offsetSampleFrame)
     {
         const uint8_t msgType = (uint8_t)(status & 0xF0u);
-        switch (msgType)
+        if (msgType == 0xC0) // Program Change
         {
-            case 0x90: // Note On
-                if (data2 > 0)
-                    engine_.noteOn((int)(data1 & 0x7Fu), (float)(data2 & 0x7Fu) / 127.0f);
-                else
-                    engine_.noteOff((int)(data1 & 0x7Fu));
-                break;
-
-            case 0x80: // Note Off
-                engine_.noteOff((int)(data1 & 0x7Fu));
-                break;
-
-            case 0xB0: // Control Change
-            {
-                const int cc = (int)(data1 & 0x7Fu);
-                const float norm = (float)(data2 & 0x7Fu) / 127.0f;
-                if (cc == 1)        engine_.setModWheelNorm(norm);
-                else if (cc == 64)  engine_.setSustainNorm(norm);
-                else if (cc == 120 || cc == 123) engine_.requestPanic();
-                break;
-            }
-
-            case 0xE0: // Pitch Bend (14-bit)
-            {
-                const int raw14 = (int)((data1 & 0x7Fu) | ((data2 & 0x7Fu) << 7));
-                engine_.setPitchBendNorm((float)raw14 / 16383.0f);
-                break;
-            }
-
-            case 0xC0: // Program Change
-                if ((int)data1 < engine_.numPrograms())
-                    engine_.setProgram((int)data1);
-                break;
-
-            default:
-                break;
+            if ((int)data1 < engine_.numPrograms())
+                engine_.setProgram((int)data1);
+            return noErr;
         }
+        if (msgType == 0xB0)
+        {
+            const int cc = (int)(data1 & 0x7Fu);
+            const float norm = (float)(data2 & 0x7Fu) / 127.0f;
+            if (cc == 1)       engine_.setModWheelNorm(norm);
+            else if (cc == 64) engine_.setSustainNorm(norm);
+            else if (cc == 120 || cc == 123) engine_.requestPanic();
+        }
+        else if (msgType == 0xE0)
+        {
+            const int raw14 = (int)((data1 & 0x7Fu) | ((data2 & 0x7Fu) << 7));
+            engine_.setPitchBendNorm((float)raw14 / 16383.0f);
+        }
+
+        dubsynth::SynthMidiEvent me{};
+        me.sampleOffset = (int)offsetSampleFrame;
+        me.data[0] = (uint8_t)(status & 0xFFu);
+        me.data[1] = (uint8_t)(data1  & 0x7Fu);
+        me.data[2] = (uint8_t)(data2  & 0x7Fu);
+        std::lock_guard<std::mutex> lock(midiMutex_);
+        if (pendingMidi_.size() < 512)
+            pendingMidi_.push_back(me);
         return noErr;
     }
 
     OSStatus startNote(MusicDeviceInstrumentID /*instrId*/,
                        MusicDeviceGroupID /*groupId*/,
                        NoteInstanceID* outNoteId,
-                       UInt32 /*offsetSampleFrame*/,
+                       UInt32 offsetSampleFrame,
                        const MusicDeviceNoteParams* inParams)
     {
         if (!inParams) return kAudio_ParamError;
         const int pitch = dubsynth::clamp((int)std::lround(inParams->mPitch), 0, 127);
-        const float vel = dubsynth::clamp(inParams->mVelocity / 127.0f, 0.0f, 1.0f);
-        engine_.noteOn(pitch, vel);
+        const int vel   = dubsynth::clamp((int)std::lround(inParams->mVelocity), 1, 127);
+        midiEvent(0x90u, (UInt32)pitch, (UInt32)vel, offsetSampleFrame);
         if (outNoteId) *outNoteId = (NoteInstanceID)pitch;
         return noErr;
     }
 
-    OSStatus stopNote(MusicDeviceGroupID /*groupId*/, NoteInstanceID noteId, UInt32 /*offsetSampleFrame*/)
+    OSStatus stopNote(MusicDeviceGroupID /*groupId*/, NoteInstanceID noteId, UInt32 offsetSampleFrame)
     {
-        engine_.noteOff(dubsynth::clamp((int)noteId, 0, 127));
+        const int pitch = dubsynth::clamp((int)noteId, 0, 127);
+        midiEvent(0x80u, (UInt32)pitch, 0u, offsetSampleFrame);
         return noErr;
     }
 
@@ -847,12 +840,26 @@ public:
         AudioUnitRenderActionFlags preFlags = (ioActionFlags ? *ioActionFlags : 0) | kAudioUnitRenderAction_PreRender;
         invokeRenderNotifies(&preFlags, inTimeStamp, inOutputBusNumber, inNumberFrames, ioData);
 
+        double bpm = 120.0;
         if (hostCallbacks_.beatAndTempoProc)
         {
             Float64 beat = 0.0, tempo = 120.0;
             if (hostCallbacks_.beatAndTempoProc(hostCallbacks_.hostUserData, &beat, &tempo) == noErr && tempo > 0.0)
-                engine_.setHostTempo(tempo);
+                bpm = tempo;
         }
+
+        std::vector<dubsynth::SynthMidiEvent> events;
+        {
+            std::lock_guard<std::mutex> lock(midiMutex_);
+            events.swap(pendingMidi_);
+        }
+        const int maxOff = std::max(0, (int)inNumberFrames - 1);
+        for (auto& e : events)
+            e.sampleOffset = dubsynth::clamp(e.sampleOffset, 0, maxOff);
+        std::stable_sort(events.begin(), events.end(),
+            [](const dubsynth::SynthMidiEvent& a, const dubsynth::SynthMidiEvent& b) {
+                return a.sampleOffset < b.sampleOffset;
+            });
 
         if (scratchL_.size() < inNumberFrames)
         {
@@ -869,7 +876,9 @@ public:
 
         {
             ScopedDenormalsOffAU denormalsGuard;
-            engine_.processBlock(outL, outR, (int)inNumberFrames);
+            engine_.processBlock(
+                outL, outR, (int)inNumberFrames, bpm,
+                events.empty() ? nullptr : events.data(), (int)events.size());
         }
 
         AudioUnitRenderActionFlags postFlags = (ioActionFlags ? *ioActionFlags : 0) | kAudioUnitRenderAction_PostRender;
@@ -934,6 +943,8 @@ private:
     std::mutex                  listenerMutex_;
     std::vector<PropertyListenerEntry> listeners_;
     std::vector<RenderNotifyEntry>     renderNotifies_;
+    std::mutex                         midiMutex_;
+    std::vector<dubsynth::SynthMidiEvent> pendingMidi_;
 };
 
 // ---------------------------------------------------------------------------

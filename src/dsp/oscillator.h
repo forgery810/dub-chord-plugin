@@ -31,17 +31,19 @@ enum class Wave { Sine = 0, Triangle = 1, Saw = 2, Square = 3 };
 class PolyBlepOsc
 {
 public:
-    void setSampleRate(double sr) { sr_ = (float)sr; setFrequency(hz_); }
+    void setSampleRate(double sr)
+    {
+        sr_ = (isFiniteDouble(sr) && sr >= 8000.0 && sr <= 768000.0) ? (float)sr : 44100.0f;
+        setFrequency(hz_);
+    }
     void setWave(Wave w) { wave_ = w; }
     void setWave(int choiceIndex) { wave_ = (Wave)clamp(choiceIndex, 0, 3); }
     void setFrequency(float hz)
     {
-        hz_ = hz;
-        inc_ = hz / sr_;
-        if (inc_ > 0.49f) inc_ = 0.49f;   // never above Nyquist
-        if (inc_ < 0.0f) inc_ = 0.0f;
+        hz_ = safeClamp(hz, 0.0f, 0.45f * sr_, 440.0f);
+        inc_ = sanitizeClamp(hz_ / sr_, 0.0f, 0.45f);
     }
-    void setPulseWidth(float pw) { pw_ = clamp(pw, 0.05f, 0.95f); }
+    void setPulseWidth(float pw) { pw_ = safeClamp(pw, 0.05f, 0.95f, 0.5f); }
     void resetPhase(float phase01 = 0.0f)
     {
         phase_ = wrapPhase(phase01);
@@ -51,7 +53,7 @@ public:
 
     float process()
     {
-        const float t = phase_;
+        const float t = wrapPhase(phase_);
         float y;
         switch (wave_)
         {
@@ -70,15 +72,14 @@ public:
             {
                 // Integrate a band-limited square (leaky, so DC drifts away).
                 const float sq = squareBlepSym(t);
-                tri_ = tri_ * (1.0f - inc_ * 0.5f) + sq * 4.0f * inc_;
+                tri_ = flushDenormal(sanitizeClamp(tri_ * (1.0f - inc_ * 0.5f) + sq * 4.0f * inc_, -2.0f, 2.0f));
                 // The leaky integrator slightly reduces the level at high frequencies; fine.
                 y = tri_;
                 break;
             }
         }
-        phase_ += inc_;
-        if (phase_ >= 1.0f) phase_ -= 1.0f;
-        return y;
+        phase_ = wrapPhase(t + inc_);
+        return sanitizeClamp(y, -2.0f, 2.0f);
     }
 
 private:
@@ -116,40 +117,49 @@ class WavetableSine
 {
 public:
     WavetableSine() { table(); }   // force table construction outside the audio thread
-    void setSampleRate(double sr) { sr_ = (float)sr; setFrequency(hz_); }
-    void setFrequency(float hz) { hz_ = hz; inc_ = hz / sr_; }
+    void setSampleRate(double sr)
+    {
+        sr_ = (isFiniteDouble(sr) && sr >= 8000.0 && sr <= 768000.0) ? (float)sr : 44100.0f;
+        setFrequency(hz_);
+    }
+    void setFrequency(float hz)
+    {
+        hz_ = safeClamp(hz, 0.0f, 0.45f * sr_, 440.0f);
+        inc_ = sanitizeClamp(hz_ / sr_, 0.0f, 0.45f);
+    }
     void resetPhase(float phase01 = 0.0f) { phase_ = wrapPhase(phase01); }
     float phase() const { return phase_; }
     // Phase modulation input in cycles (FM/PM synthesis): y = sin(2pi (phase + pm)).
     float process(float pm = 0.0f)
     {
-        const float y = lookup(phase_ + pm);
-        phase_ += inc_;
-        phase_ -= (float)(int)phase_;   // works for inc in [0,1)
-        if (phase_ < 0.0f) phase_ += 1.0f;
+        const float y = lookup(phase_ + sanitize(pm));
+        phase_ = wrapPhase(phase_ + inc_);
         return y;
     }
-    static float lookup(float phase01)
+    static float lookup(float phase01) noexcept
     {
         const float* tab = table();
         const float p = wrapPhase(phase01) * (float)kSize;
-        const int i = (int)p;
-        const float f = p - (float)i;
+        const int i = clamp((int)p, 0, kSize - 1);
+        const float f = clamp(p - (float)i, 0.0f, 1.0f);
         return tab[i] + f * (tab[i + 1] - tab[i]);
     }
 
 private:
     static const int kSize = 1024;
-    static const float* table()
+    struct TableHolder
     {
-        static float tab[kSize + 1];
-        static bool built = false;
-        if (!built)
+        float tab[kSize + 1];
+        TableHolder()
         {
-            for (int i = 0; i <= kSize; ++i) tab[i] = std::sin(kTwoPi * (float)i / (float)kSize);
-            built = true;
+            for (int i = 0; i <= kSize; ++i)
+                tab[i] = std::sin(kTwoPi * (float)i / (float)kSize);
         }
-        return tab;
+    };
+    static const float* table() noexcept
+    {
+        static const TableHolder holder;
+        return holder.tab;
     }
     float sr_ = 44100.0f, hz_ = 440.0f, inc_ = 440.0f / 44100.0f, phase_ = 0.0f;
 };

@@ -24,6 +24,7 @@
 #define MPC_DSP_SMOOTHER_H
 
 #include <cmath>
+#include "math.h"
 
 namespace mpc {
 namespace dsp {
@@ -34,17 +35,28 @@ public:
     // Time to reach ~63% of a step. Call from prepare() (or when the time changes).
     void setTime(float ms, double sampleRate)
     {
-        const float n = ms * 0.001f * (float)sampleRate;
-        coeff_ = n <= 1.0f ? 1.0f : 1.0f - std::exp(-1.0f / n);
+        const double safeSr = (isFiniteDouble(sampleRate) && sampleRate >= 8000.0) ? sampleRate : 44100.0;
+        const float safeMs  = safeClamp(ms, 0.0f, 60000.0f, 10.0f);
+        const float n = safeMs * 0.001f * (float)safeSr;
+        coeff_ = n <= 1.0f ? 1.0f : sanitizeClamp(1.0f - std::exp(-1.0f / n), 0.0f, 1.0f);
     }
-    void setTarget(float target) { target_ = target; }
+    void setTarget(float target)
+    {
+        if (isFiniteFloat(target)) target_ = target;
+    }
     // Jump immediately (use in prepare/reset and when a parameter should not glide).
-    void snap(float value) { value_ = target_ = value; }
+    void snap(float value)
+    {
+        const float safe = sanitize(value);
+        value_ = target_ = safe;
+    }
     float process()
     {
+        if (!isFiniteFloat(value_)) value_ = sanitize(target_);
         value_ += coeff_ * (target_ - value_);
         // Snap when close so isSmoothing() goes false and no denormals linger.
         if (std::fabs(target_ - value_) < 1.0e-6f) value_ = target_;
+        value_ = sanitize(value_);
         return value_;
     }
     float value() const { return value_; }
@@ -58,18 +70,19 @@ private:
 class LinearRamp
 {
 public:
-    void snap(float value) { value_ = target_ = value; step_ = 0.0f; remaining_ = 0; }
+    void snap(float value) { const float s = sanitize(value); value_ = target_ = s; step_ = 0.0f; remaining_ = 0; }
     // Ramp from the current value to `target` over `numFrames` calls of next().
     void setTarget(float target, int numFrames)
     {
+        if (!isFiniteFloat(target)) return;
         target_ = target;
         if (numFrames <= 0 || target == value_) { value_ = target; step_ = 0.0f; remaining_ = 0; return; }
-        step_ = (target - value_) / (float)numFrames;
+        step_ = sanitize((target - value_) / (float)numFrames);
         remaining_ = numFrames;
     }
     float next()
     {
-        if (remaining_ > 0) { value_ += step_; if (--remaining_ == 0) value_ = target_; }
+        if (remaining_ > 0) { value_ = sanitize(value_ + step_); if (--remaining_ == 0) value_ = target_; }
         return value_;
     }
     float value() const { return value_; }

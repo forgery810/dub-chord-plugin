@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: MIT
 
 #include "../src/vst3_abi.h"
+#include "../src/dsp/math.h"
+#include "../src/dsp/safety_limiter.h"
 
 #include <dlfcn.h>
 
@@ -251,6 +253,14 @@ int main(int argc, char** argv)
     setup.maxSamplesPerBlock = 512;
     setup.sampleRate = 48000.0;
     proc->setupProcessing(setup);
+    const uint32 lat = proc->getLatencySamples();
+    const uint32 expLat = (uint32)mpc::dsp::StereoSafetyLimiter::computeLookaheadSamples(48000.0);
+    if (lat != expLat || lat == 0)
+    {
+        std::fprintf(stderr, "FAIL: Reported latency=%u expected=%u\n", lat, expLat);
+        return 1;
+    }
+    std::printf("[OK] Reported latency: %u samples\n", lat);
     comp->setActive(1);
     proc->setProcessing(1);
 
@@ -296,9 +306,11 @@ int main(int argc, char** argv)
             std::fprintf(stderr, "FAIL: process() failed on block %d\n", blk);
             return 1;
         }
+        constexpr float kCeilingLimit = mpc::dsp::StereoSafetyLimiter::kPeakCeiling + 1.0e-5f;
         for (int i = 0; i < 512; ++i)
         {
-            if (!std::isfinite(bufL[(size_t)i]) || !std::isfinite(bufR[(size_t)i]))
+            if (!mpc::dsp::isFiniteFloat(bufL[(size_t)i]) || !mpc::dsp::isFiniteFloat(bufR[(size_t)i]) ||
+                std::fabs(bufL[(size_t)i]) > kCeilingLimit || std::fabs(bufR[(size_t)i]) > kCeilingLimit)
                 hasNonFinite = true;
             peak = std::max(peak, std::max(std::fabs(bufL[(size_t)i]), std::fabs(bufR[(size_t)i])));
         }

@@ -468,6 +468,12 @@ public:
                 return noErr;
 
             case kAudioUnitProperty_Latency:
+                if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
+                if (*ioDataSize < sizeof(Float64)) return kAudioUnitErr_InvalidPropertyValue;
+                *static_cast<Float64*>(outData) = dubsynth::StereoSafetyLimiter::computeLatencySeconds(streamFormat_.mSampleRate);
+                *ioDataSize = sizeof(Float64);
+                return noErr;
+
             case kAudioUnitProperty_CPULoad:
                 if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
                 if (*ioDataSize < sizeof(Float64)) return kAudioUnitErr_InvalidPropertyValue;
@@ -726,7 +732,12 @@ public:
                     asbd.mSampleRate < 0.0)
                     return kAudioUnitErr_FormatNotSupported;
                 if (asbd.mSampleRate > 0.0)
+                {
+                    if (!dubsynth::isFiniteDouble(asbd.mSampleRate) || asbd.mSampleRate < 8000.0 || asbd.mSampleRate > 384000.0)
+                        return kAudioUnitErr_FormatNotSupported;
                     streamFormat_.mSampleRate = asbd.mSampleRate;
+                    notifyPropertyChanged(kAudioUnitProperty_Latency, kAudioUnitScope_Global, 0);
+                }
                 notifyPropertyChanged(propId, scope, elem);
                 return noErr;
             }
@@ -740,9 +751,11 @@ public:
                 if (inDataSize < sizeof(Float64))
                     return kAudioUnitErr_InvalidPropertyValue;
                 const Float64 sr = *static_cast<const Float64*>(inData);
-                if (sr <= 0.0) return kAudioUnitErr_InvalidPropertyValue;
+                if (!dubsynth::isFiniteDouble(sr) || sr < 8000.0 || sr > 384000.0)
+                    return kAudioUnitErr_InvalidPropertyValue;
                 streamFormat_.mSampleRate = sr;
                 notifyPropertyChanged(propId, scope, elem);
+                notifyPropertyChanged(kAudioUnitProperty_Latency, kAudioUnitScope_Global, 0);
                 return noErr;
             }
 
@@ -922,6 +935,7 @@ public:
         if (scope != kAudioUnitScope_Global) return kAudioUnitErr_InvalidScope;
         if (elem != 0) return kAudioUnitErr_InvalidElement;
         if ((int)paramId >= engine_.numParams()) return kAudioUnitErr_InvalidParameter;
+        if (!dubsynth::isFiniteFloat(value)) return noErr;
         const auto& pr = engine_.param((int)paramId);
         if (pr.kind == dubsynth::ParamSpec::Kind::Choice)
             engine_.set((int)paramId, std::round(value));
@@ -1039,8 +1053,10 @@ public:
                        const MusicDeviceNoteParams* inParams)
     {
         if (!inParams) return kAudio_ParamError;
-        const int pitch = dubsynth::clamp((int)std::lround(inParams->mPitch), 0, 127);
-        const int vel   = dubsynth::clamp((int)std::lround(inParams->mVelocity), 1, 127);
+        const float safePitch = dubsynth::safeClamp(inParams->mPitch, 0.0f, 127.0f, 60.0f);
+        const float safeVel   = dubsynth::safeClamp(inParams->mVelocity, 1.0f, 127.0f, 100.0f);
+        const int pitch = dubsynth::clamp((int)std::lround(safePitch), 0, 127);
+        const int vel   = dubsynth::clamp((int)std::lround(safeVel), 1, 127);
         midiEvent(0x90u, (UInt32)pitch, (UInt32)vel, offsetSampleFrame);
         if (outNoteId) *outNoteId = (NoteInstanceID)pitch;
         return noErr;
@@ -1072,7 +1088,8 @@ public:
         if (hostCallbacks_.beatAndTempoProc)
         {
             Float64 beat = 0.0, tempo = 120.0;
-            if (hostCallbacks_.beatAndTempoProc(hostCallbacks_.hostUserData, &beat, &tempo) == noErr && tempo > 0.0)
+            if (hostCallbacks_.beatAndTempoProc(hostCallbacks_.hostUserData, &beat, &tempo) == noErr &&
+                dubsynth::isFiniteDouble(tempo) && tempo > 0.0)
                 bpm = tempo;
         }
 

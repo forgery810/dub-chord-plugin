@@ -13,6 +13,7 @@
 #define MPC_DSP_ONEPOLE_H
 
 #include <cmath>
+#include "math.h"
 
 namespace mpc {
 namespace dsp {
@@ -22,14 +23,20 @@ class OnePoleLP
 public:
     void setCutoff(float hz, double sampleRate)
     {
-        const float x = 2.0f * 3.14159265f * hz / (float)sampleRate;
-        a_ = 1.0f - std::exp(-(x < 0.0f ? 0.0f : x));
-        if (a_ > 1.0f) a_ = 1.0f;
+        const double safeSr = (isFiniteDouble(sampleRate) && sampleRate >= 8000.0) ? sampleRate : 44100.0;
+        const float safeHz = safeClamp(hz, 0.0f, 0.49f * (float)safeSr, 1000.0f);
+        const float x = 2.0f * 3.14159265f * safeHz / (float)safeSr;
+        a_ = sanitizeClamp(1.0f - std::exp(-(x < 0.0f ? 0.0f : x)), 0.0f, 1.0f);
     }
     // Directly set the coefficient (0..1, 1 = no filtering).
-    void setCoeff(float a) { a_ = a; }
-    void reset(float value = 0.0f) { z_ = value; }
-    float process(float x) { z_ += a_ * (x - z_); return z_; }
+    void setCoeff(float a) { a_ = sanitizeClamp(a, 0.0f, 1.0f); }
+    void reset(float value = 0.0f) { z_ = sanitize(value); }
+    float process(float x)
+    {
+        x = sanitizeClamp(x, -64.0f, 64.0f);
+        z_ = flushDenormal(z_ + a_ * (x - z_));
+        return z_;
+    }
     float last() const { return z_; }
 private:
     float a_ = 1.0f, z_ = 0.0f;
@@ -40,7 +47,11 @@ class OnePoleHP
 public:
     void setCutoff(float hz, double sampleRate) { lp_.setCutoff(hz, sampleRate); }
     void reset() { lp_.reset(); }
-    float process(float x) { return x - lp_.process(x); }
+    float process(float x)
+    {
+        x = sanitizeClamp(x, -64.0f, 64.0f);
+        return x - lp_.process(x);
+    }
 private:
     OnePoleLP lp_;
 };
@@ -51,13 +62,15 @@ class DCBlocker
 public:
     void prepare(double sampleRate, float cutoffHz = 10.0f)
     {
-        r_ = 1.0f - (2.0f * 3.14159265f * cutoffHz / (float)sampleRate);
-        if (r_ < 0.0f) r_ = 0.0f;
+        const double safeSr = (isFiniteDouble(sampleRate) && sampleRate >= 8000.0) ? sampleRate : 44100.0;
+        const float safeHz = safeClamp(cutoffHz, 1.0f, 200.0f, 10.0f);
+        r_ = sanitizeClamp(1.0f - (2.0f * 3.14159265f * safeHz / (float)safeSr), 0.90f, 0.9997f);
     }
     void reset() { x1_ = y1_ = 0.0f; }
     float process(float x)
     {
-        const float y = x - x1_ + r_ * y1_;
+        x = sanitizeClamp(x, -64.0f, 64.0f);
+        const float y = flushDenormal(sanitizeClamp(x - x1_ + r_ * y1_, -64.0f, 64.0f));
         x1_ = x; y1_ = y;
         return y;
     }

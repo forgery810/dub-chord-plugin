@@ -23,6 +23,7 @@
 #include <vector>
 #include <cstring>
 #include <cmath>
+#include "math.h"
 
 namespace mpc {
 namespace dsp {
@@ -30,11 +31,15 @@ namespace dsp {
 class DelayLine
 {
 public:
+    static constexpr int kMaxSupportedDelay = (1 << 23) - 4; // ~8.3M samples (~43s @ 192 kHz)
+
     // Allocates. Prepare-time only.
     void prepare(int maxDelaySamples)
     {
+        if (maxDelaySamples < 1) maxDelaySamples = 1;
+        if (maxDelaySamples > kMaxSupportedDelay) maxDelaySamples = kMaxSupportedDelay;
         int size = 16;
-        while (size < maxDelaySamples + 2) size <<= 1;
+        while (size < maxDelaySamples + 2 && size < (1 << 24)) size <<= 1;
         buffer_.assign((size_t)size, 0.0f);
         mask_ = size - 1;
         maxDelay_ = maxDelaySamples;
@@ -53,20 +58,23 @@ public:
 
     void write(float x)
     {
-        buffer_[(size_t)write_] = x;
+        if (buffer_.empty()) return;
+        buffer_[(size_t)write_] = flushDenormal(sanitizeClamp(x, -64.0f, 64.0f));
         write_ = (write_ + 1) & mask_;
     }
 
     float readInt(int delaySamples) const
     {
+        if (buffer_.empty()) return 0.0f;
         delaySamples = clampDelay(delaySamples);
         return buffer_[(size_t)((write_ - delaySamples) & mask_)];
     }
 
     float readLinear(float delaySamples) const
     {
-        if (delaySamples < 1.0f) delaySamples = 1.0f;
-        if (delaySamples > (float)maxDelay_) delaySamples = (float)maxDelay_;
+        if (buffer_.empty()) return 0.0f;
+        const float maxD = (float)(maxDelay_ > 1 ? maxDelay_ : 1);
+        delaySamples = safeClamp(delaySamples, 1.0f, maxD, 1.0f);
         const int   d  = (int)delaySamples;
         const float f  = delaySamples - (float)d;
         const int   i0 = (write_ - d) & mask_;
@@ -78,15 +86,16 @@ public:
     // First-order allpass interpolation (Dattorro). Call once per sample.
     float readAllpass(float delaySamples)
     {
-        if (delaySamples < 1.0f) delaySamples = 1.0f;
-        if (delaySamples > (float)maxDelay_ - 1.0f) delaySamples = (float)maxDelay_ - 1.0f;
+        if (buffer_.empty()) return 0.0f;
+        const float maxD = (float)(maxDelay_ > 2 ? (maxDelay_ - 1) : 1);
+        delaySamples = safeClamp(delaySamples, 1.0f, maxD, 1.0f);
         int   d = (int)delaySamples;
         float f = delaySamples - (float)d;
         if (f < 0.1f) { f += 1.0f; --d; if (d < 1) { d = 1; f = 0.1f; } }   // keep the allpass coefficient stable
         const float eta = (1.0f - f) / (1.0f + f);
         const int   i0 = (write_ - d) & mask_;
         const int   i1 = (i0 - 1) & mask_;
-        const float y = buffer_[(size_t)i1] + eta * (buffer_[(size_t)i0] - ap_);
+        const float y = flushDenormal(sanitizeClamp(buffer_[(size_t)i1] + eta * (buffer_[(size_t)i0] - ap_), -64.0f, 64.0f));
         ap_ = y;
         return y;
     }

@@ -136,10 +136,10 @@ def main():
     os.makedirs(bin_dir, exist_ok=True)
     vst3_bin   = os.path.join(bin_dir, "Dub Synth.vst3")
 
-    print("[1/4] Compiling VST3 plugin ->", os.path.relpath(vst3_bin, PROJECT_DIR))
+    print("[1/5] Compiling VST3 plugin ->", os.path.relpath(vst3_bin, PROJECT_DIR))
     t0 = time.time()
     compile_vst3 = zig + [
-        "c++", "-std=c++17", "-O2", "-shared",
+        "c++", "-std=c++17", "-O3", "-shared",
         "-target", "x86_64-windows-gnu",
         "-Wall", "-Wextra", "-Wno-pragma-pack",
         "-I" + SRC_DIR,
@@ -150,8 +150,21 @@ def main():
     run_cmd(compile_vst3)
     print(f"      OK ({os.path.getsize(vst3_bin) // 1024} KB, {time.time() - t0:.1f}s)")
 
+    safety_exe = os.path.join(BUILD_DIR, "test_dsp_safety.exe")
+    print("[2/5] Compiling & Running Adversarial DSP Safety Suite ->", os.path.relpath(safety_exe, PROJECT_DIR))
+    compile_safety = zig + [
+        "c++", "-std=c++17", "-O3",
+        "-target", "x86_64-windows-gnu",
+        "-Wall", "-Wextra", "-Wno-pragma-pack",
+        "-I" + SRC_DIR,
+        "-o", safety_exe,
+        os.path.join(TOOLS_DIR, "test_dsp_safety.cpp"),
+    ]
+    run_cmd(compile_safety)
+    run_cmd([safety_exe])
+
     test_exe = os.path.join(BUILD_DIR, "test_vst3.exe")
-    print("[2/4] Compiling VST3 Host Validator ->", os.path.relpath(test_exe, PROJECT_DIR))
+    print("[3/5] Compiling VST3 Host Validator ->", os.path.relpath(test_exe, PROJECT_DIR))
     compile_test = zig + [
         "c++", "-std=c++17", "-O2",
         "-target", "x86_64-windows-gnu",
@@ -168,7 +181,7 @@ def main():
     png_out  = os.path.join(BUILD_DIR, "gui_preview.png")
     docs_png = os.path.join(DOCS_DIR, "gui_preview.png")
 
-    print("[3/4] Running VST3 Host Verification, Audio Render & GUI Capture...")
+    print("[4/5] Running VST3 Host Verification, Audio Render & GUI Capture...")
     run_cmd([test_exe, vst3_bin, wav_out, bmp_out])
 
     if os.path.isfile(bmp_out):
@@ -180,7 +193,7 @@ def main():
         print("      Updated README image  ->", os.path.relpath(docs_png, PROJECT_DIR))
 
     zip_out = os.path.join(BUILD_DIR, "Dub-Synth-Windows-x64-VST3.zip")
-    print("[4/4] Packaging GitHub Release ZIP ->", os.path.relpath(zip_out, PROJECT_DIR))
+    print("[5/5] Packaging GitHub Release ZIP ->", os.path.relpath(zip_out, PROJECT_DIR))
     package_release_zip(bundle_dir, vst3_bin, zip_out)
 
     print("\n" + "=" * 72)

@@ -117,7 +117,7 @@ if(APPLE)
     )
 
     # -----------------------------------------------------------------------
-    # 3. macOS VST3 Validator Tool
+    # 3. macOS VST3 Validator & Adversarial DSP Safety Test Tools
     # -----------------------------------------------------------------------
     add_executable(test_vst3_mac
         tools/test_vst3_mac.cpp
@@ -125,4 +125,10 @@ if(APPLE)
     target_include_directories(test_vst3_mac PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_compile_options(test_vst3_mac PRIVATE -Wall -Wextra -Wno-pragma-pack)
     target_link_libraries(test_vst3_mac PRIVATE "-framework CoreFoundation")
+
+    add_executable(test_dsp_safety
+        tools/test_dsp_safety.cpp
+    )
+    target_include_directories(test_dsp_safety PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_compile_options(test_dsp_safety PRIVATE -Wall -Wextra -Wno-pragma-pack)
 endif()

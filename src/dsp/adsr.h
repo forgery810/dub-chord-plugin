@@ -18,6 +18,7 @@
 #define MPC_DSP_ADSR_H
 
 #include <cmath>
+#include "math.h"
 
 namespace mpc {
 namespace dsp {
@@ -27,16 +28,23 @@ class ADSR
 public:
     enum class Stage { Idle = 0, Attack, Decay, Sustain, Release };
 
-    void setSampleRate(double sr) { sr_ = (float)sr; set(attackMs_, decayMs_, sustain_, releaseMs_); }
+    void setSampleRate(double sr)
+    {
+        sr_ = (isFiniteDouble(sr) && sr >= 8000.0 && sr <= 768000.0) ? (float)sr : 44100.0f;
+        set(attackMs_, decayMs_, sustain_, releaseMs_);
+    }
 
     void set(float attackMs, float decayMs, float sustain, float releaseMs)
     {
-        attackMs_ = attackMs; decayMs_ = decayMs; sustain_ = sustain < 0.0f ? 0.0f : (sustain > 1.0f ? 1.0f : sustain); releaseMs_ = releaseMs;
-        attackCoef_  = coef(attackMs,  kAttackRatio);
+        attackMs_  = safeClamp(attackMs, 0.1f, 30000.0f, 5.0f);
+        decayMs_   = safeClamp(decayMs, 0.1f, 30000.0f, 100.0f);
+        sustain_   = safeClamp(sustain, 0.0f, 1.0f, 0.8f);
+        releaseMs_ = safeClamp(releaseMs, 0.1f, 30000.0f, 100.0f);
+        attackCoef_  = coef(attackMs_,  kAttackRatio);
         attackBase_  = (1.0f + kAttackRatio) * (1.0f - attackCoef_);
-        decayCoef_   = coef(decayMs,   kDecayRatio);
+        decayCoef_   = coef(decayMs_,   kDecayRatio);
         decayBase_   = (sustain_ - kDecayRatio) * (1.0f - decayCoef_);
-        releaseCoef_ = coef(releaseMs, kDecayRatio);
+        releaseCoef_ = coef(releaseMs_, kDecayRatio);
         releaseBase_ = -kDecayRatio * (1.0f - releaseCoef_);
     }
     void setAttack(float ms)  { set(ms, decayMs_, sustain_, releaseMs_); }

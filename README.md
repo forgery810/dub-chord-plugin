@@ -8,6 +8,7 @@
 - **macOS (11.0+ Universal `arm64` + `x86_64`):** VST3 (`Dub Synth.vst3`) & Audio Unit (`Dub Synth.component`)  
 **Polyphony:** 8-Voice Polyphonic Chord / Unison Stack (`32 Main Oscillators + 8 Sub Oscillators`)  
 **GUI Resolution:** Resizable (`50%`–`200%`, `1180 x 720` default) Single-Panel Hardware Amber Interface  
+**Validation:** Tested & passed with Tracktion **`pluginval`** (strictness level 10, 0 errors/warnings), Apple **`auval`**, and an adversarial DSP safety test suite  
 **License:** MIT
 
 ---
@@ -69,7 +70,7 @@ Each GitHub Release includes **both** the Windows and macOS packages:
    - **`Dub Throw`**: Boosts Voice-to-FX Send and `Dly Fdbk` for dub echo throws.
    - **`Detune/Drf`**: Scales `Detune`, `Ana Drift`, `Ana Slop`, and `Wow/Flut`.
    - **`Sat / Grit`**: Scales `WS Drive`, `Filt Drive`, and `Noise Lvl`.
-   - **`Master`**: Master output gain (`-40.0 .. +6.0 dB`) feeding the final soft-clipping limiter.
+   - **`Master`**: Master output gain (`-40.0 .. +6.0 dB`) feeding the end-of-chain stereo-linked lookahead safety limiter (bit-exact IEEE-754 finite guard, `12 Hz` DC blocker, `-1.0 dBFS` brickwall peak ceiling with reported `1.5 ms` lookahead latency, and gentle sustained-RMS guard).
 3. **Interactive Dual Amber Hardware Scopes**:
    - **`OSC WAVE` Scope**: Displays the real-time `Triangle → Sawtooth → Pulse` waveform morph with `2:1`/`3:1` FM phase modulation and animated PWM. Drag inside the scope to adjust `Wave Morph` and `FM Amount`.
    - **`SHAPER OUT` Scope**: Displays the pre-filter waveshaper output curve (`Tape` / `TubeFold` / `BitCrush`) with live `WS Drive`, `WS Bias`, and `WS Mix`. Drag inside the scope to adjust `WS Drive` and `WS Bias`.
@@ -100,7 +101,14 @@ Requires **Python 3.9+** (no Steinberg VST3 SDK download or Visual Studio instal
 python tools/build.py
 ```
 
-This compiles `build/Dub Synth.vst3`, verifies all VST3 interfaces, 81 parameters (`77` synth + `4` VST3), 6 factory programs, state serialization, audio rendering (`build/test_vst3.wav`), CPU% & GUI render benchmarks, refreshes `docs/gui_preview.png`, and packages `build/Dub-Synth-Windows-x64-VST3.zip`.
+This compiles `build/Dub Synth.vst3`, runs the adversarial DSP safety suite (`tools/test_dsp_safety.cpp`), verifies all VST3 interfaces, latency reporting, 81 parameters (`77` synth + `4` VST3), 6 factory programs, state serialization, audio rendering (`build/test_vst3.wav`), CPU% & GUI render benchmarks, refreshes `docs/gui_preview.png`, and packages `build/Dub-Synth-Windows-x64-VST3.zip`.
+
+### Validation (`pluginval`)
+The Windows VST3 bundle has been validated with **Tracktion `pluginval`** at maximum strictness (`--strictness-level 10`, 0 errors/warnings):
+
+```powershell
+pluginval --strictness-level 10 --validate "build/Dub Synth.vst3"
+```
 
 ### macOS Universal (`arm64` + `x86_64`, VST3 + AU)
 Requires **Xcode Command Line Tools** and **CMake 3.21+** (no Steinberg VST3 SDK or JUCE required):

@@ -298,13 +298,14 @@ public:
 
     uint32 VST3_API getLatencySamples() override
     {
-        return 0;
+        return (uint32)std::max(0, engine_.latencySamples());
     }
 
     tresult VST3_API setupProcessing(ProcessSetup& setup) override
     {
-        sampleRate_ = setup.sampleRate > 8000.0 ? setup.sampleRate : 44100.0;
-        const int maxBlock = std::max(4096, (int)setup.maxSamplesPerBlock);
+        sampleRate_ = (isFiniteDouble(setup.sampleRate) && setup.sampleRate >= 8000.0 && setup.sampleRate <= 384000.0)
+            ? setup.sampleRate : 44100.0;
+        const int maxBlock = std::max(4096, clamp((int)setup.maxSamplesPerBlock, 1, 65536));
         scratchL_.resize((size_t)maxBlock, 0.0f);
         scratchR_.resize((size_t)maxBlock, 0.0f);
         engine_.prepare(sampleRate_);
@@ -362,9 +363,10 @@ public:
                 if (e.type == Event::kNoteOnEvent)
                 {
                     const int note = clamp((int)e.noteOn.pitch, 0, 127);
-                    const int vel  = (e.noteOn.velocity <= 0.0f)
+                    const float rawVel = sanitizeClamp(e.noteOn.velocity, 0.0f, 1.0f);
+                    const int vel  = (rawVel <= 0.0f)
                         ? 0
-                        : clamp((int)std::lround(e.noteOn.velocity * 127.0f), 1, 127);
+                        : clamp((int)std::lround(rawVel * 127.0f), 1, 127);
                     SynthMidiEvent& me = midiEvents[numMidi++];
                     me.sampleOffset = offset;
                     me.data[0] = (vel > 0) ? 0x90 : 0x80;
@@ -463,8 +465,8 @@ public:
                     engine_.processBlock(scratchL_.data(), scratchR_.data(), slice, bpm, localEvents, localCount);
                     for (int i = 0; i < slice; ++i)
                     {
-                        outL[pos + i] = (double)scratchL_[(size_t)i];
-                        outR[pos + i] = (double)scratchR_[(size_t)i];
+                        outL[pos + i] = (double)sanitizeClamp(scratchL_[(size_t)i], -1.0f, 1.0f);
+                        outR[pos + i] = (double)sanitizeClamp(scratchR_[(size_t)i], -1.0f, 1.0f);
                     }
                     pos += slice;
                 }
@@ -624,7 +626,7 @@ public:
             }
             char* end = nullptr;
             const double v = std::strtod(ascii, &end);
-            if (end == ascii) return kResultFalse;
+            if (end == ascii || !isFiniteDouble(v)) return kResultFalse;
             valueNormalized = (ParamValue)pr.toNormalised((float)v);
             return kResultOk;
         }
@@ -633,15 +635,17 @@ public:
 
     ParamValue VST3_API normalizedParamToPlain(ParamID id, ParamValue valueNormalized) override
     {
+        const double safe = isFiniteDouble(valueNormalized) ? clamp(valueNormalized, 0.0, 1.0) : 0.0;
         if ((int)id >= 0 && (int)id < engine_.numParams())
-            return (ParamValue)engine_.param((int)id).toPlain((float)valueNormalized);
+            return (ParamValue)engine_.param((int)id).toPlain((float)safe);
         if (id == kParamProgram)
-            return std::round(valueNormalized * (double)std::max(1, engine_.numPrograms() - 1));
-        return valueNormalized;
+            return std::round(safe * (double)std::max(1, engine_.numPrograms() - 1));
+        return safe;
     }
 
     ParamValue VST3_API plainParamToNormalized(ParamID id, ParamValue plainValue) override
     {
+        if (!isFiniteDouble(plainValue)) return 0.0;
         if ((int)id >= 0 && (int)id < engine_.numParams())
             return (ParamValue)engine_.param((int)id).toNormalised((float)plainValue);
         if (id == kParamProgram)
@@ -824,6 +828,8 @@ public:
 private:
     void applyNormalizedParam(ParamID id, ParamValue value)
     {
+        if (!isFiniteDouble(value))
+            return;
         const float norm = (float)clamp(value, 0.0, 1.0);
         if ((int)id >= 0 && (int)id < engine_.numParams())
         {

@@ -11,6 +11,8 @@
 #include <windows.h>
 
 #include "../src/vst3_abi.h"
+#include "../src/dsp/math.h"
+#include "../src/dsp/safety_limiter.h"
 
 #include <algorithm>
 #include <chrono>
@@ -147,6 +149,47 @@ public:
 
 private:
     std::vector<Event> events_;
+};
+
+class SinglePointParamQueue final : public IParamValueQueue
+{
+public:
+    SinglePointParamQueue(ParamID id, ParamValue val) : id_(id), val_(val) {}
+    tresult VST3_API queryInterface(const TUID, void** obj) override { *obj = nullptr; return kNoInterface; }
+    uint32  VST3_API addRef() override  { return 1; }
+    uint32  VST3_API release() override { return 1; }
+    ParamID VST3_API getParameterId() override { return id_; }
+    int32   VST3_API getPointCount() override { return 1; }
+    tresult VST3_API getPoint(int32 index, int32& sampleOffset, ParamValue& value) override
+    {
+        if (index != 0) return kInvalidArgument;
+        sampleOffset = 0;
+        value = val_;
+        return kResultOk;
+    }
+    tresult VST3_API addPoint(int32, ParamValue, int32&) override { return kNotImplemented; }
+private:
+    ParamID id_;
+    ParamValue val_;
+};
+
+class SimpleParamChanges final : public IParameterChanges
+{
+public:
+    tresult VST3_API queryInterface(const TUID, void** obj) override { *obj = nullptr; return kNoInterface; }
+    uint32  VST3_API addRef() override  { return 1; }
+    uint32  VST3_API release() override { return 1; }
+    int32   VST3_API getParameterCount() override { return (int32)queues_.size(); }
+    IParamValueQueue* VST3_API getParameterData(int32 index) override
+    {
+        if (index < 0 || index >= (int32)queues_.size()) return nullptr;
+        return &queues_[(size_t)index];
+    }
+    IParamValueQueue* VST3_API addParameterData(const ParamID&, int32&) override { return nullptr; }
+    void add(ParamID id, ParamValue val) { queues_.emplace_back(id, val); }
+    void clear() { queues_.clear(); }
+private:
+    std::vector<SinglePointParamQueue> queues_;
 };
 
 static std::string wstrToAscii(const TChar* ws)
@@ -336,6 +379,14 @@ int main(int argc, char** argv)
     setup.maxSamplesPerBlock = 256;
     setup.sampleRate = 44100.0;
     proc->setupProcessing(setup);
+    const uint32 reportedLatency = proc->getLatencySamples();
+    const uint32 expectedLatency = (uint32)mpc::dsp::StereoSafetyLimiter::computeLookaheadSamples(44100.0);
+    std::printf("[VST3] Reported Latency: %u samples (expected %u)\n", reportedLatency, expectedLatency);
+    if (reportedLatency != expectedLatency || reportedLatency == 0)
+    {
+        std::fprintf(stderr, "ERROR: Invalid latency reporting: got %u expected %u\n", reportedLatency, expectedLatency);
+        return 1;
+    }
     comp->activateBus(kAudio, kOutput, 0, 1);
     comp->activateBus(kEvent, kInput, 0, 1);
     comp->setActive(1);
@@ -419,7 +470,9 @@ int main(int argc, char** argv)
     const double rms = std::sqrt(sumSq / (double)(totalFrames * 2));
     std::printf("[VST3] Audio render complete: Peak L=%.3f R=%.3f | RMS=%.4f | Audio CPU (2x HQ): %.2f%%\n",
                 peakL, peakR, rms, audioCpuPct);
-    if (peakL < 0.01f || peakR < 0.01f || !std::isfinite(peakL) || !std::isfinite(peakR))
+    constexpr float kCeilingLimit = mpc::dsp::StereoSafetyLimiter::kPeakCeiling + 1.0e-5f;
+    if (peakL < 0.01f || peakR < 0.01f || !mpc::dsp::isFiniteFloat(peakL) || !mpc::dsp::isFiniteFloat(peakR) ||
+        peakL > kCeilingLimit || peakR > kCeilingLimit)
     {
         std::fprintf(stderr, "ERROR: Invalid audio output levels!\n");
         return 1;
@@ -467,7 +520,7 @@ int main(int argc, char** argv)
             if (b >= 10 && b < 200) earlyPeak = std::max(earlyPeak, blkPeak);
             if (b >= testBlocks - 40) latePeak = std::max(latePeak, blkPeak);
         }
-        if (latePeak >= earlyPeak * 0.85f || !std::isfinite(latePeak))
+        if (latePeak >= earlyPeak * 0.85f || !mpc::dsp::isFiniteFloat(latePeak))
         {
             std::fprintf(stderr, "ERROR: Deep Spring tail did not decay! earlyPeak=%.4f latePeak=%.4f\n", earlyPeak, latePeak);
             return 1;
@@ -488,6 +541,94 @@ int main(int argc, char** argv)
         }
         std::printf("[VST3] Spring decay & preset-switch reset verified (early=%.3f -> late=%.4f, post-switch=%.6f)\n",
                     earlyPeak, latePeak, switchPeak);
+    }
+
+    // Adversarial VST3 wrapper stress: NaN/+-Inf param queue, NaN velocity, NaN tempo, max overload in 32-bit & 64-bit
+    {
+        uint32_t fNanBits = 0x7FC00000u;
+        uint64_t dNanBits = 0x7FF8000000000000ULL;
+        uint64_t dInfBits = 0x7FF0000000000000ULL;
+        float fNan = 0.0f;
+        double dNan = 0.0, dInf = 0.0;
+        std::memcpy(&fNan, &fNanBits, 4);
+        std::memcpy(&dNan, &dNanBits, 8);
+        std::memcpy(&dInf, &dInfBits, 8);
+
+        // Max out drives, stage gains, resonance, feedback, reverb
+        for (ParamID p = 0; p < 77; ++p)
+            ctrl->setParamNormalized(p, 1.0);
+        // Inject NaN / Inf via controller and via process parameter queue
+        ctrl->setParamNormalized(11, dNan);
+        ctrl->setParamNormalized(12, dInf);
+
+        SimpleParamChanges badChanges;
+        badChanges.add(0, dNan);
+        badChanges.add(11, dInf);
+        badChanges.add(52, -dInf);
+
+        events.clear();
+        Event badNote{};
+        badNote.type = Event::kNoteOnEvent;
+        badNote.noteOn.pitch = 60;
+        badNote.noteOn.velocity = fNan;
+        events.addEvent(badNote);
+        Event hotNote{};
+        hotNote.type = Event::kNoteOnEvent;
+        hotNote.noteOn.pitch = 48;
+        hotNote.noteOn.velocity = 1.0f;
+        events.addEvent(hotNote);
+
+        ProcessContext badCtx = pctx;
+        badCtx.tempo = dNan;
+
+        float fL[256], fR[256];
+        for (int i = 0; i < 256; ++i) { fL[i] = fNan; fR[i] = fNan; }
+        float* fCh[2] = {fL, fR};
+        AudioBusBuffers fBus{2, 0, {fCh}};
+        float advPeak32 = 0.0f;
+        for (int b = 0; b < 40; ++b)
+        {
+            ProcessData pd{0, kSample32, 256, 0, 1, nullptr, &fBus, (b == 0) ? &badChanges : nullptr, nullptr, (b == 0) ? &events : nullptr, nullptr, &badCtx};
+            proc->process(pd);
+            for (int i = 0; i < 256; ++i)
+            {
+                if (!mpc::dsp::isFiniteFloat(fL[i]) || !mpc::dsp::isFiniteFloat(fR[i]) ||
+                    std::fabs(fL[i]) > kCeilingLimit || std::fabs(fR[i]) > kCeilingLimit)
+                {
+                    std::fprintf(stderr, "ERROR: VST3 32-bit adversarial safety breach blk %d[%d]: L=%g R=%g\n", b, i, fL[i], fR[i]);
+                    return 1;
+                }
+                advPeak32 = std::max(advPeak32, std::max(std::fabs(fL[i]), std::fabs(fR[i])));
+            }
+        }
+
+        double dL[256], dR[256];
+        for (int i = 0; i < 256; ++i) { dL[i] = dNan; dR[i] = dInf; }
+        double* dCh[2] = {dL, dR};
+        AudioBusBuffers dBus{};
+        dBus.numChannels = 2;
+        dBus.channelBuffers64 = dCh;
+        double advPeak64 = 0.0;
+        for (int b = 0; b < 20; ++b)
+        {
+            ProcessData pd{0, kSample64, 256, 0, 1, nullptr, &dBus, nullptr, nullptr, nullptr, nullptr, &badCtx};
+            proc->process(pd);
+            for (int i = 0; i < 256; ++i)
+            {
+                if (!mpc::dsp::isFiniteDouble(dL[i]) || !mpc::dsp::isFiniteDouble(dR[i]) ||
+                    std::fabs(dL[i]) > (double)kCeilingLimit || std::fabs(dR[i]) > (double)kCeilingLimit)
+                {
+                    std::fprintf(stderr, "ERROR: VST3 64-bit adversarial safety breach blk %d[%d]: L=%g R=%g\n", b, i, dL[i], dR[i]);
+                    return 1;
+                }
+                advPeak64 = std::max(advPeak64, std::max(std::fabs(dL[i]), std::fabs(dR[i])));
+            }
+        }
+
+        // Restore clean preset 0 for GUI screenshot capture
+        ctrl->setParamNormalized(1000, 0.0);
+        std::printf("[VST3] Adversarial 32/64-bit NaN/Inf/overload test PASSED (peak32=%.4f, peak64=%.4f <= %.4f)\n",
+                    advPeak32, advPeak64, kCeilingLimit);
     }
 
     // Trigger a note right before capturing the GUI so the voice LEDs and meters light up!

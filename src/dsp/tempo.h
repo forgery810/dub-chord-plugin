@@ -16,8 +16,10 @@
 #ifndef MPC_DSP_TEMPO_H
 #define MPC_DSP_TEMPO_H
 
+#include <cmath>
 #include <string>
 #include <vector>
+#include "math.h"
 
 namespace mpc {
 namespace dsp {
@@ -54,23 +56,37 @@ inline std::vector<std::string> divisionNames()
     return v;
 }
 
-inline float safeBpm(double bpm) { return (bpm > 1.0 && bpm < 999.0) ? (float)bpm : 120.0f; }
-inline float beatsToSeconds(float beats, double bpm) { return beats * 60.0f / safeBpm(bpm); }
-inline float secondsToBeats(float seconds, double bpm) { return seconds * safeBpm(bpm) / 60.0f; }
-inline float beatsToSamples(float beats, double bpm, double sampleRate) { return beatsToSeconds(beats, bpm) * (float)sampleRate; }
-inline float samplesToBeats(float samples, double bpm, double sampleRate) { return secondsToBeats(samples / (float)sampleRate, bpm); }
-inline float beatsToHz(float beats, double bpm) { const float s = beatsToSeconds(beats, bpm); return s > 0.0f ? 1.0f / s : 0.0f; }
+inline float safeBpm(double bpm) { return (isFiniteDouble(bpm) && bpm > 1.0 && bpm < 999.0) ? (float)bpm : 120.0f; }
+inline float beatsToSeconds(float beats, double bpm) { return safeClamp(beats, 0.0001f, 1024.0f, 1.0f) * 60.0f / safeBpm(bpm); }
+inline float secondsToBeats(float seconds, double bpm) { return sanitizeClamp(seconds, 0.0f, 3600.0f) * safeBpm(bpm) / 60.0f; }
+inline float beatsToSamples(float beats, double bpm, double sampleRate)
+{
+    const double safeSr = (isFiniteDouble(sampleRate) && sampleRate >= 8000.0) ? sampleRate : 44100.0;
+    return beatsToSeconds(beats, bpm) * (float)safeSr;
+}
+inline float samplesToBeats(float samples, double bpm, double sampleRate)
+{
+    const double safeSr = (isFiniteDouble(sampleRate) && sampleRate >= 8000.0) ? sampleRate : 44100.0;
+    return secondsToBeats(sanitize(samples) / (float)safeSr, bpm);
+}
+inline float beatsToHz(float beats, double bpm) { const float s = beatsToSeconds(beats, bpm); return s > 1.0e-5f ? 1.0f / s : 0.0f; }
 
 // Position helpers for sequencer-style plugins (ppq = quarter notes since song start).
-inline double ppqToStep(double ppq, float stepBeats) { return ppq / (double)stepBeats; }
+inline double ppqToStep(double ppq, float stepBeats)
+{
+    if (!isFiniteDouble(ppq) || !isFiniteFloat(stepBeats) || stepBeats <= 1.0e-6f) return 0.0;
+    return ppq / (double)stepBeats;
+}
 // Phase 0..1 inside a cycle of `beats` length at song position ppq.
 inline float ppqPhase(double ppq, float beats)
 {
-    if (beats <= 0.0f) return 0.0f;
+    if (!isFiniteDouble(ppq) || !isFiniteFloat(beats) || beats <= 1.0e-6f) return 0.0f;
     double cycles = ppq / (double)beats;
-    cycles -= (double)(long long)cycles;
-    if (cycles < 0.0) cycles += 1.0;
-    return (float)cycles;
+    if (!isFiniteDouble(cycles)) return 0.0f;
+    cycles -= std::floor(cycles);
+    if (!isFiniteDouble(cycles) || cycles < 0.0 || cycles >= 1.0) return 0.0f;
+    const float out = (float)cycles;
+    return (out >= 1.0f || out < 0.0f) ? 0.0f : out;
 }
 
 } // namespace dsp

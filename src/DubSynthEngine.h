@@ -20,6 +20,7 @@
 #include "dsp/noise.h"
 #include "dsp/onepole.h"
 #include "dsp/oscillator.h"
+#include "dsp/safety_limiter.h"
 #include "dsp/smoother.h"
 #include "dsp/svf.h"
 #include "dsp/tempo.h"
@@ -193,6 +194,7 @@ struct ParamSpec
 
     float toPlain(float norm) const
     {
+        if (!isFiniteFloat(norm)) return def;
         norm = clamp(norm, 0.0f, 1.0f);
         switch (kind)
         {
@@ -218,6 +220,7 @@ struct ParamSpec
 
     float toNormalised(float plain) const
     {
+        if (!isFiniteFloat(plain)) plain = def;
         switch (kind)
         {
             case Kind::Bool:
@@ -370,10 +373,12 @@ struct HalfBand2x
         void reset() { x1 = y1 = 0.0f; }
         inline float process(float x, float c)
         {
+            x = sanitizeClamp(x, -32.0f, 32.0f);
             const float y = c * (x - y1) + x1;
+            if (!isFiniteFloat(y)) { reset(); return 0.0f; }
             x1 = x;
-            y1 = flushDenormal(y);
-            return y;
+            y1 = flushDenormal(clamp(y, -32.0f, 32.0f));
+            return y1;
         }
     };
 
@@ -408,8 +413,11 @@ class LadderLP24
 public:
     void setSampleRate(double sr, bool doReset = true)
     {
-        sr_ = (float)sr;
-        nyq_ = std::min(18000.0f, 0.44f * sr_);
+        const double safeSr = (isFiniteDouble(sr) && sr >= 8000.0 && sr <= 768000.0) ? sr : 44100.0;
+        sr_ = (float)safeSr;
+        nyq_ = std::min(18000.0f, 0.42f * sr_);
+        const float gTop = std::tan(kPi * nyq_ / sr_);
+        gMax_ = clamp(gTop / (1.0f + gTop), 0.05f, 0.85f);
         if (doReset) reset();
     }
 
@@ -420,23 +428,23 @@ public:
 
     void set(float cutoffHz, float reso01, float driveGain)
     {
-        cutoffHz = clamp(cutoffHz, 20.0f, nyq_);
-        reso01 = clamp(reso01, 0.0f, 0.96f);
-        drive_ = clamp(driveGain, 1.0f, 6.0f);
+        cutoffHz = safeClamp(cutoffHz, 20.0f, nyq_, 1000.0f);
+        reso01 = safeClamp(reso01, 0.0f, 0.95f, 0.0f);
+        drive_ = safeClamp(driveGain, 1.0f, 6.0f, 1.0f);
         invDriveNorm_ = (1.0f / std::pow(drive_, 0.65f)) * (1.0f / (1.0f + 0.35f * reso01 * reso01));
 
         const float g = std::tan(kPi * cutoffHz / sr_);
-        G_ = g / (1.0f + g);
+        G_ = sanitizeClamp(g / (1.0f + g), 0.0005f, gMax_);
         G2_ = G_ * G_;
         G3_ = G2_ * G_;
         G4_ = G2_ * G2_;
-        k_ = 3.92f * reso01;
+        k_ = 3.85f * reso01;
         alpha_ = 1.0f / (1.0f + k_ * G4_);
     }
 
     void copyCoeffsFrom(const LadderLP24& o)
     {
-        sr_ = o.sr_; nyq_ = o.nyq_;
+        sr_ = o.sr_; nyq_ = o.nyq_; gMax_ = o.gMax_;
         G_ = o.G_; G2_ = o.G2_; G3_ = o.G3_; G4_ = o.G4_;
         k_ = o.k_; alpha_ = o.alpha_;
         drive_ = o.drive_; invDriveNorm_ = o.invDriveNorm_;
@@ -444,8 +452,12 @@ public:
 
     float process(float x, float cvBleed = 0.0f, float resoGrit = 0.0f)
     {
-        const float S = G3_ * s_[0] + G2_ * s_[1] + G_ * s_[2] + s_[3];
-        const float selfFm = resoGrit * (0.22f * S + 0.14f * S * std::fabs(S));
+        x = sanitizeClamp(x, -32.0f, 32.0f);
+        cvBleed = sanitizeClamp(cvBleed, -0.45f, 0.45f);
+        resoGrit = sanitizeClamp(resoGrit, 0.0f, 1.0f);
+
+        const float S = sanitizeClamp(G3_ * s_[0] + G2_ * s_[1] + G_ * s_[2] + s_[3], -8.0f, 8.0f);
+        const float selfFm = resoGrit * (0.18f * S + 0.10f * fastTanh(S) * std::fabs(S));
         const float totalMod = cvBleed + selfFm;
 
         float gEff = G_;
@@ -453,21 +465,24 @@ public:
         float fbS = S;
         if (std::fabs(totalMod) > 1.0e-5f)
         {
-            gEff = clamp(G_ * clamp(1.0f + totalMod, 0.50f, 1.50f), 0.001f, 0.94f);
+            gEff = clamp(G_ * clamp(1.0f + totalMod, 0.50f, 1.50f), 0.001f, gMax_);
             const float g2 = gEff * gEff;
             const float g3 = g2 * gEff;
             const float g4 = g2 * g2;
             alpha = 1.0f / (1.0f + k_ * g4);
-            fbS = g3 * s_[0] + g2 * s_[1] + gEff * s_[2] + s_[3];
+            fbS = sanitizeClamp(g3 * s_[0] + g2 * s_[1] + gEff * s_[2] + s_[3], -8.0f, 8.0f);
         }
 
         const float xSat = fastTanh(x * drive_) * invDriveNorm_;
         float fbNl = fastTanh(fbS);
         if (resoGrit > 0.001f)
         {
-            const float sd = fbS * (1.0f + 1.5f * resoGrit);
-            const float asym = fastTanh(sd + 0.34f * resoGrit * sd * sd) - 0.12f * resoGrit;
-            const float fold = asym - 0.20f * resoGrit * sd * clamp(sd * sd - 0.4f, 0.0f, 1.5f);
+            const float sd = clamp(fbS * (1.0f + 1.5f * resoGrit), -4.0f, 4.0f);
+            // Gate asymmetry DC offset to zero at silence and keep feedback strictly bounded.
+            const float envGate = fastTanh(sd * sd * 2.0f);
+            const float asym = fastTanh(sd + 0.34f * resoGrit * sd * sd) - 0.12f * resoGrit * envGate;
+            const float foldAmt = clamp(sd * sd - 0.4f, 0.0f, 1.0f);
+            const float fold = fastTanh(asym - 0.16f * resoGrit * fastTanh(sd) * foldAmt);
             fbNl = lerp(fbNl, fold, resoGrit);
         }
 
@@ -480,14 +495,20 @@ public:
             {
                 y = fastTanh(y * (1.0f + 0.35f * resoGrit)) * (1.0f / (1.0f + 0.22f * resoGrit));
             }
-            s_[i] = 2.0f * y - s_[i];
+            const float nextS = 2.0f * y - s_[i];
+            if (!isFiniteFloat(nextS))
+            {
+                reset();
+                return 0.0f;
+            }
+            s_[i] = flushDenormal(clamp(nextS, -8.0f, 8.0f));
             v = y;
         }
-        return v;
+        return sanitizeClamp(v, -8.0f, 8.0f);
     }
 
 private:
-    float sr_ = 44100.0f, nyq_ = 19400.0f;
+    float sr_ = 44100.0f, nyq_ = 18000.0f, gMax_ = 0.78f;
     float G_ = 0.1f, G2_ = 0.01f, G3_ = 0.001f, G4_ = 0.0001f;
     float k_ = 0.0f, alpha_ = 1.0f;
     float drive_ = 1.0f, invDriveNorm_ = 1.0f;
@@ -504,16 +525,19 @@ struct TenHzDCBlocker
 
     void setSampleRate(double sr, bool doReset = true)
     {
-        r = clamp(1.0f - (kTwoPi * 10.0f / (float)sr), 0.99f, 0.9997f);
+        const double safeSr = (isFiniteDouble(sr) && sr >= 8000.0) ? sr : 44100.0;
+        r = sanitizeClamp(1.0f - (kTwoPi * 10.0f / (float)safeSr), 0.95f, 0.9997f);
         if (doReset) reset();
     }
     void reset() { x1 = y1 = 0.0f; }
     float process(float x)
     {
+        x = sanitizeClamp(x, -32.0f, 32.0f);
         const float y = x - x1 + r * y1;
+        if (!isFiniteFloat(y)) { reset(); return 0.0f; }
         x1 = x;
-        y1 = flushDenormal(y);
-        return y;
+        y1 = flushDenormal(clamp(y, -32.0f, 32.0f));
+        return y1;
     }
 };
 
@@ -530,7 +554,11 @@ struct MorphFmOsc
     float triState = 0.0f;
     float prevPm = 0.0f;
 
-    void setSampleRate(double sampleRate) { sr = (float)sampleRate; }
+    void setSampleRate(double sampleRate)
+    {
+        sr = (isFiniteDouble(sampleRate) && sampleRate >= 8000.0 && sampleRate <= 768000.0)
+            ? (float)sampleRate : 44100.0f;
+    }
 
     void resetPhase(float p01)
     {
@@ -542,8 +570,11 @@ struct MorphFmOsc
 
     void setFrequency(float hz, float fmRatio)
     {
-        inc = clamp(hz / sr, 0.00001f, 0.48f);
-        fmInc = clamp((hz * fmRatio) / sr, 0.00001f, 0.48f);
+        const float maxHz = std::min(18000.0f, 0.45f * sr);
+        const float safeHz = safeClamp(hz, 1.0f, maxHz, 220.0f);
+        const float safeRatio = safeClamp(fmRatio, 0.25f, 8.0f, 2.0f);
+        inc = sanitizeClamp(safeHz / sr, 0.00001f, 0.45f);
+        fmInc = sanitizeClamp(std::min(safeHz * safeRatio, maxHz) / sr, 0.00001f, 0.45f);
     }
 
     static float polyBlep(float t, float dt)
@@ -556,19 +587,23 @@ struct MorphFmOsc
 
     float process(float morph01, float fmAmt, float pwmMod, float pwmActivity)
     {
+        morph01     = sanitizeClamp(morph01, 0.0f, 1.0f);
+        fmAmt       = sanitizeClamp(fmAmt, 0.0f, 1.0f);
+        pwmMod      = sanitizeClamp(pwmMod, -0.8f, 0.8f);
+        pwmActivity = sanitizeClamp(pwmActivity, 0.0f, 1.0f);
+
         float pm = 0.0f;
         if (fmAmt > 0.001f)
         {
             pm = WavetableSine::lookup(fmPhase) * (fmAmt * 0.42f);
-            fmPhase += fmInc;
-            if (fmPhase >= 1.0f) fmPhase -= 1.0f;
+            fmPhase = wrapPhase(fmPhase + fmInc);
         }
         float dPm = pm - prevPm;
         if (dPm > 0.5f) dPm -= 1.0f;
         else if (dPm < -0.5f) dPm += 1.0f;
         prevPm = pm;
 
-        const float effInc = clamp(std::fabs(inc + dPm), 0.00001f, 0.48f);
+        const float effInc = clamp(std::fabs(inc + dPm), 0.00001f, 0.45f);
         const float t = wrapPhase(phase + pm);
         float saw = 2.0f * t - 1.0f - polyBlep(t, effInc);
 
@@ -602,9 +637,8 @@ struct MorphFmOsc
             out = lerp(out, pulse, extraPulse);
         }
 
-        phase += inc;
-        if (phase >= 1.0f) phase -= 1.0f;
-        return out;
+        phase = wrapPhase(phase + inc);
+        return sanitizeClamp(out, -2.0f, 2.0f);
     }
 };
 
@@ -618,14 +652,17 @@ public:
 
     void setSampleRate(double sr)
     {
-        sr_ = (float)sr;
+        sr_ = (isFiniteDouble(sr) && sr >= 8000.0 && sr <= 768000.0) ? (float)sr : 44100.0f;
         coeffsValid_ = false;
         set(attackMs_, decayMs_, sustain_, releaseMs_);
     }
 
     void set(float attackMs, float decayMs, float sustain, float releaseMs)
     {
-        const float sustClamped = clamp(sustain, 0.0f, 1.0f);
+        attackMs  = safeClamp(attackMs, 0.5f, 30000.0f, 2.0f);
+        decayMs   = safeClamp(decayMs, 1.0f, 30000.0f, 220.0f);
+        releaseMs = safeClamp(releaseMs, 1.0f, 30000.0f, 120.0f);
+        const float sustClamped = safeClamp(sustain, 0.0f, 1.0f, 0.0f);
         if (coeffsValid_ &&
             attackMs == attackMs_ &&
             decayMs == decayMs_ &&
@@ -746,13 +783,18 @@ private:
 inline float processWaveshaperSample(float x, int wsType, float drive, float bias,
                                      int& crushCount, int crushStep, float& crushHold, float quantSteps)
 {
-    const float xb = x + bias;
+    x = sanitizeClamp(x, -32.0f, 32.0f);
+    drive = safeClamp(drive, 1.0f, 20.0f, 1.0f);
+    bias = sanitizeClamp(bias, -1.0f, 1.0f);
+    crushStep = std::max(1, crushStep);
+    quantSteps = safeClamp(quantSteps, 1.0f, 65536.0f, 64.0f);
+    const float xb = clamp(x + bias, -32.0f, 32.0f);
     const float gx = drive * xb;
     switch (wsType)
     {
         case 0: // Tape (Soft Asymmetrical)
         {
-            const float x2 = 0.15f * xb * xb * drive;
+            const float x2 = clamp(0.15f * xb * xb * drive, 0.0f, 32.0f);
             return fastTanh(gx + x2) - fastTanh(x2);
         }
         case 1: // Tube / Fold
@@ -767,10 +809,10 @@ inline float processWaveshaperSample(float x, int wsType, float drive, float bia
             {
                 crushCount = crushStep;
                 const float driven = fastTanh(gx * 0.45f);
-                crushHold = std::round(driven * quantSteps) / quantSteps;
+                crushHold = sanitizeClamp(std::round(driven * quantSteps) / quantSteps, -1.0f, 1.0f);
             }
             --crushCount;
-            return crushHold;
+            return sanitizeClamp(crushHold, -1.0f, 1.0f);
         }
     }
 }
@@ -1281,21 +1323,23 @@ struct ChordStabVoice
                 const float fltDriftOct = (fltDriftCurrent * 22.0f * ep.analogSlop01) / 1200.0f;
 
                 const float envOct   = ep.envToCutoff * 5.5f * fEnv;
-                const float totalOct = envOct + velCutOct + ep.lfo1ModOct + randCutOct + voiceCutTrim * ep.analogSlop01 + fltDriftOct;
-                const float lpHz     = clamp(ep.cutoffHz * std::pow(2.0f, totalOct), 30.0f, 18000.0f);
-                const float lpReso   = clamp(ep.resonance01 + voiceResoTrim * ep.analogSlop01, 0.0f, 0.96f);
+                const float totalOct = sanitizeClamp(envOct + velCutOct + ep.lfo1ModOct + randCutOct + voiceCutTrim * ep.analogSlop01 + fltDriftOct, -8.0f, 8.0f);
+                const float maxCutHz = std::min(18000.0f, 0.42f * (float)sr);
+                const float lpHz     = clamp(ep.cutoffHz * std::pow(2.0f, totalOct), 30.0f, maxCutHz);
+                const float lpReso   = clamp(ep.resonance01 + voiceResoTrim * ep.analogSlop01, 0.0f, 0.95f);
                 ladderL.set(lpHz, lpReso, ep.filterDriveGain);
                 ladderR.copyCoeffsFrom(ladderL);
 
-                const float bpHz   = clamp(ep.bpCutoffHz * std::pow(2.0f, envOct * 0.5f + randCutOct * 0.5f + (voiceCutTrim * 0.5f + fltDriftOct * 0.5f) * ep.analogSlop01), 120.0f, 6000.0f);
-                const float bpReso = clamp(ep.bpReso01 + voiceResoTrim * 0.5f * ep.analogSlop01, 0.0f, 0.96f);
+                const float bpOct  = sanitizeClamp(envOct * 0.5f + randCutOct * 0.5f + (voiceCutTrim * 0.5f + fltDriftOct * 0.5f) * ep.analogSlop01, -6.0f, 6.0f);
+                const float bpHz   = clamp(ep.bpCutoffHz * std::pow(2.0f, bpOct), 120.0f, std::min(6000.0f, maxCutHz));
+                const float bpReso = clamp(ep.bpReso01 + voiceResoTrim * 0.5f * ep.analogSlop01, 0.0f, 0.95f);
                 bpL.set(bpHz, bpReso);
                 bpR.copyCoeffsFrom(bpL);
 
                 if (hpActive)
                 {
-                    const float hpQ = clamp(0.15f + 0.30f * ep.resonance01, 0.0f, 0.95f);
-                    hpL.set(ep.hpCutoffHz, hpQ);
+                    const float hpQ = clamp(0.15f + 0.30f * ep.resonance01, 0.0f, 0.92f);
+                    hpL.set(clamp(ep.hpCutoffHz, 20.0f, std::min(1200.0f, maxCutHz)), hpQ);
                     hpR.copyCoeffsFrom(hpL);
                 }
 
@@ -1384,14 +1428,14 @@ struct ChordStabVoice
             }
 
             const float velAmp = velScale * 1.15f * stageGainSmooth[3];
-            float outL = filtOutL * aEnv * velAmp;
-            float outR = filtOutR * aEnv * velAmp;
+            float outL = sanitizeClamp(filtOutL * aEnv * velAmp, -8.0f, 8.0f);
+            float outR = sanitizeClamp(filtOutR * aEnv * velAmp, -8.0f, 8.0f);
 
             if (stealSamplesLeft > 0)
             {
                 const float fade = (float)stealSamplesLeft / (float)stealSamplesTotal;
-                outL = outL * (1.0f - fade) + stealStartL * fade;
-                outR = outR * (1.0f - fade) + stealStartR * fade;
+                outL = sanitizeClamp(outL * (1.0f - fade) + stealStartL * fade, -8.0f, 8.0f);
+                outR = sanitizeClamp(outR * (1.0f - fade) + stealStartR * fade, -8.0f, 8.0f);
                 --stealSamplesLeft;
             }
 
@@ -1426,7 +1470,8 @@ struct BbdStereoChorus
 
     void prepare(double sampleRate)
     {
-        sr = sampleRate;
+        sr = (isFiniteDouble(sampleRate) && sampleRate >= 8000.0 && sampleRate <= 768000.0)
+            ? sampleRate : 44100.0;
         const int maxSamps = (int)std::ceil(msToSamples(25.0f, sr)) + 16;
         dlL.prepare(maxSamps);
         dlR.prepare(maxSamps);
@@ -1446,27 +1491,32 @@ struct BbdStereoChorus
 
     void process(float* L, float* R, int n, float mix01)
     {
+        mix01 = sanitizeClamp(mix01, 0.0f, 1.0f);
         const float centerSamps = msToSamples(10.0f, sr);
         const float depthSamps  = msToSamples(4.8f, sr);
 
         for (int i = 0; i < n; ++i)
         {
-            const float inL = L[i];
-            const float inR = R[i];
+            const float inL = sanitizeClamp(L[i], -8.0f, 8.0f);
+            const float inR = sanitizeClamp(R[i], -8.0f, 8.0f);
             dlL.write(inL);
             dlR.write(inR);
 
             const float modL = WavetableSine::lookup(phase);
             const float modR = WavetableSine::lookup(phase + 0.25f);
-            phase += inc;
-            if (phase >= 1.0f) phase -= 1.0f;
+            phase = wrapPhase(phase + inc);
 
             if (mix01 > 0.001f)
             {
                 const float wetL = bbdLpL.process(dlL.readLinear(centerSamps + modL * depthSamps));
                 const float wetR = bbdLpR.process(dlR.readLinear(centerSamps + modR * depthSamps));
-                L[i] = lerp(inL, 0.72f * (inL + wetL), mix01);
-                R[i] = lerp(inR, 0.72f * (inR + wetR), mix01);
+                L[i] = sanitizeClamp(lerp(inL, 0.72f * (inL + wetL), mix01), -8.0f, 8.0f);
+                R[i] = sanitizeClamp(lerp(inR, 0.72f * (inR + wetR), mix01), -8.0f, 8.0f);
+            }
+            else
+            {
+                L[i] = inL;
+                R[i] = inR;
             }
         }
     }
@@ -1482,7 +1532,8 @@ struct DelayLoopPhaser
 
     void prepare(double sampleRate)
     {
-        sr = sampleRate > 8000.0 ? sampleRate : 44100.0;
+        sr = (isFiniteDouble(sampleRate) && sampleRate >= 8000.0 && sampleRate <= 768000.0)
+            ? sampleRate : 44100.0;
         inc = 0.27f / (float)sr;
         reset();
     }
@@ -1499,26 +1550,36 @@ struct DelayLoopPhaser
 
     inline float runStage(float& z, float x, float a)
     {
+        x = sanitizeClamp(x, -8.0f, 8.0f);
         const float y = a * x + z;
-        z = flushDenormal(x - a * y);
-        return y;
+        const float nz = x - a * y;
+        if (!isFiniteFloat(y) || !isFiniteFloat(nz))
+        {
+            z = 0.0f;
+            return 0.0f;
+        }
+        z = flushDenormal(clamp(nz, -8.0f, 8.0f));
+        return clamp(y, -8.0f, 8.0f);
     }
 
     void processSample(float& xL, float& xR, float amount01)
     {
+        xL = sanitizeClamp(xL, -8.0f, 8.0f);
+        xR = sanitizeClamp(xR, -8.0f, 8.0f);
+        amount01 = sanitizeClamp(amount01, 0.0f, 1.0f);
         if (amount01 <= 0.001f) return;
 
         const float lfoL = WavetableSine::lookup(phase);
         const float lfoR = WavetableSine::lookup(phase + 0.25f);
-        phase += inc;
-        if (phase >= 1.0f) phase -= 1.0f;
+        phase = wrapPhase(phase + inc);
 
+        const float maxHz = std::min(3600.0f, 0.40f * (float)sr);
         const float hzL = 620.0f * std::pow(2.0f, lfoL * 1.35f);
         const float hzR = 620.0f * std::pow(2.0f, lfoR * 1.35f);
-        const float tL  = std::tan(kPi * clamp(hzL, 120.0f, 3600.0f) / (float)sr);
-        const float tR  = std::tan(kPi * clamp(hzR, 120.0f, 3600.0f) / (float)sr);
-        const float aL  = clamp((tL - 1.0f) / (tL + 1.0f), -0.95f, 0.95f);
-        const float aR  = clamp((tR - 1.0f) / (tR + 1.0f), -0.95f, 0.95f);
+        const float tL  = std::tan(kPi * clamp(hzL, 120.0f, maxHz) / (float)sr);
+        const float tR  = std::tan(kPi * clamp(hzR, 120.0f, maxHz) / (float)sr);
+        const float aL  = sanitizeClamp((tL - 1.0f) / (tL + 1.0f), -0.95f, 0.95f);
+        const float aR  = sanitizeClamp((tR - 1.0f) / (tR + 1.0f), -0.95f, 0.95f);
 
         float yL = xL;
         float yR = xR;
@@ -1529,8 +1590,8 @@ struct DelayLoopPhaser
         }
 
         const float k = 0.45f * amount01;
-        xL = xL * (1.0f - k) + yL * k;
-        xR = xR * (1.0f - k) + yR * k;
+        xL = sanitizeClamp(xL * (1.0f - k) + yL * k, -8.0f, 8.0f);
+        xR = sanitizeClamp(xR * (1.0f - k) + yR * k, -8.0f, 8.0f);
     }
 };
 
@@ -1656,6 +1717,8 @@ struct DubReverb
                  float* outL, float* outR, int n,
                  float revMix01, float dlyToRev01, float decaySec, float damp01, int revType)
     {
+        revMix01   = sanitizeClamp(revMix01, 0.0f, 1.0f);
+        dlyToRev01 = sanitizeClamp(dlyToRev01, 0.0f, 1.0f);
         if (revMix01 <= 0.001f && dlyToRev01 <= 0.001f) return;
 
         updateCoeffsIfNeeded(revType, decaySec, damp01);
@@ -1665,21 +1728,22 @@ struct DubReverb
             const float modDepth = 8.0f * ((float)sr / 44100.0f);
             for (int i = 0; i < n; ++i)
             {
-                const float srcL = inL[i] * revMix01 + dlyTapL[i] * dlyToRev01;
-                const float srcR = inR[i] * revMix01 + dlyTapR[i] * dlyToRev01;
+                const float rawL = sanitize(inL[i]) * revMix01 + sanitize(dlyTapL[i]) * dlyToRev01;
+                const float rawR = sanitize(inR[i]) * revMix01 + sanitize(dlyTapR[i]) * dlyToRev01;
+                const float srcL = fastTanh(rawL * 0.25f) * 4.0f;
+                const float srcR = fastTanh(rawR * 0.25f) * 4.0f;
 
                 const float zL = plateApL.readInt(pApLen[0]);
-                const float wL = srcL + zL * 0.5f;
+                const float wL = clamp(srcL + zL * 0.5f, -8.0f, 8.0f);
                 plateApL.write(flushDenormal(wL));
                 const float difL = zL - wL * 0.5f;
 
                 const float zR = plateApR.readInt(pApLen[1]);
-                const float wR = srcR + zR * 0.5f;
+                const float wR = clamp(srcR + zR * 0.5f, -8.0f, 8.0f);
                 plateApR.write(flushDenormal(wR));
                 const float difR = zR - wR * 0.5f;
 
-                modPhase += modInc;
-                if (modPhase >= 1.0f) modPhase -= 1.0f;
+                modPhase = wrapPhase(modPhase + modInc);
 
                 float t[8];
                 float sum = 0.0f;
@@ -1704,11 +1768,13 @@ struct DubReverb
                 {
                     const float inj = (k & 1) == 0 ? difL : difR;
                     const float next = inj * 0.26f + (t[k] - householder) * gPlate[k];
-                    plateTank[k].write(flushDenormal(next));
+                    // Transparent soft saturation above +-2 prevents eigenmode buildup under continuous overload.
+                    const float bounded = fastTanh(next * 0.25f) * 4.0f;
+                    plateTank[k].write(flushDenormal(bounded));
                 }
 
-                const float wetL = dcHpL.process((t[0] + t[2] + t[4] - t[6] - 0.3f * t[1]) * 0.34f);
-                const float wetR = dcHpR.process((t[1] + t[3] + t[5] - t[7] - 0.3f * t[0]) * 0.34f);
+                const float wetL = sanitizeClamp(dcHpL.process((t[0] + t[2] + t[4] - t[6] - 0.3f * t[1]) * 0.34f), -8.0f, 8.0f);
+                const float wetR = sanitizeClamp(dcHpR.process((t[1] + t[3] + t[5] - t[7] - 0.3f * t[0]) * 0.34f), -8.0f, 8.0f);
 
                 outL[i] += wetL;
                 outR[i] += wetR;
@@ -1719,8 +1785,10 @@ struct DubReverb
             // Dub Spring: 6-stage dispersed chirp allpass chain + passive crossed twin spring tanks
             for (int i = 0; i < n; ++i)
             {
-                const float srcL = inL[i] * revMix01 + dlyTapL[i] * dlyToRev01;
-                const float srcR = inR[i] * revMix01 + dlyTapR[i] * dlyToRev01;
+                const float rawL = sanitize(inL[i]) * revMix01 + sanitize(dlyTapL[i]) * dlyToRev01;
+                const float rawR = sanitize(inR[i]) * revMix01 + sanitize(dlyTapR[i]) * dlyToRev01;
+                const float srcL = fastTanh(rawL * 0.25f) * 4.0f;
+                const float srcR = fastTanh(rawR * 0.25f) * 4.0f;
 
                 const float t0 = springDamp[0].process(springTank[0].readInt(sLen[0]));
                 const float t1 = springDamp[1].process(springTank[1].readInt(sLen[1]));
@@ -1729,17 +1797,19 @@ struct DubReverb
                 for (int k = 0; k < 6; ++k)
                 {
                     const float z = springAp[k].readInt(sApLen[k]);
-                    const float w = x + z * 0.62f;
+                    const float w = clamp(x + z * 0.62f, -8.0f, 8.0f);
                     springAp[k].write(flushDenormal(w));
-                    x = z - w * 0.62f;
+                    x = clamp(z - w * 0.62f, -8.0f, 8.0f);
                 }
                 x = fastTanh(x * 0.85f);
 
-                springTank[0].write(flushDenormal(x + (srcL - srcR) * 0.20f + t0 * gSpring[0] * 0.62f - t1 * gSpring[1] * 0.16f));
-                springTank[1].write(flushDenormal(x + (srcR - srcL) * 0.20f + t1 * gSpring[1] * 0.62f + t0 * gSpring[0] * 0.16f));
+                const float tank0In = x + (srcL - srcR) * 0.20f + t0 * gSpring[0] * 0.62f - t1 * gSpring[1] * 0.16f;
+                const float tank1In = x + (srcR - srcL) * 0.20f + t1 * gSpring[1] * 0.62f + t0 * gSpring[0] * 0.16f;
+                springTank[0].write(flushDenormal(fastTanh(tank0In * 0.25f) * 4.0f));
+                springTank[1].write(flushDenormal(fastTanh(tank1In * 0.25f) * 4.0f));
 
-                const float wetL = dcHpL.process((t0 * 0.72f + t1 * 0.28f + x * 0.25f) * 0.65f);
-                const float wetR = dcHpR.process((t1 * 0.72f + t0 * 0.28f + x * 0.25f) * 0.65f);
+                const float wetL = sanitizeClamp(dcHpL.process((t0 * 0.72f + t1 * 0.28f + x * 0.25f) * 0.65f), -8.0f, 8.0f);
+                const float wetR = sanitizeClamp(dcHpR.process((t1 * 0.72f + t0 * 0.28f + x * 0.25f) * 0.65f), -8.0f, 8.0f);
 
                 outL[i] += wetL;
                 outR[i] += wetR;
@@ -1895,14 +1965,21 @@ public:
     void setNormalised(int i, float norm)
     {
         if (i < 0 || i >= (int)params_.size()) return;
-        normValues_[(size_t)i].store(clamp(norm, 0.0f, 1.0f), std::memory_order_relaxed);
+        const float safeNorm = isFiniteFloat(norm)
+            ? clamp(norm, 0.0f, 1.0f)
+            : params_[(size_t)i].toNormalised(params_[(size_t)i].def);
+        normValues_[(size_t)i].store(safeNorm, std::memory_order_relaxed);
     }
 
     void set(int i, float plain)
     {
         if (i < 0 || i >= (int)params_.size()) return;
-        setNormalised(i, params_[(size_t)i].toNormalised(plain));
+        const float safePlain = isFiniteFloat(plain) ? plain : params_[(size_t)i].def;
+        setNormalised(i, params_[(size_t)i].toNormalised(safePlain));
     }
+
+    int latencySamples() const { return safetyLimiter_.latencySamples(); }
+    double latencySeconds() const { return safetyLimiter_.latencySeconds(); }
 
     int numPrograms() const { return (int)programs_.size(); }
     int currentProgram() const { return currentProgram_.load(std::memory_order_relaxed); }
@@ -1925,7 +2002,8 @@ public:
     // MIDI Controller mappings from VST3 host
     void setPitchBendNorm(float norm01)
     {
-        const int raw = clamp((int)std::lround((norm01 * 2.0f - 1.0f) * 8192.0f), -8192, 8191);
+        const float safe = safeClamp(norm01, 0.0f, 1.0f, 0.5f);
+        const int raw = clamp((int)std::lround((safe * 2.0f - 1.0f) * 8192.0f), -8192, 8191);
         pendingPitchBend_.store(raw, std::memory_order_relaxed);
         hasPendingPitchBend_.store(true, std::memory_order_release);
     }
@@ -1936,14 +2014,15 @@ public:
 
     void setSustainNorm(float norm01)
     {
-        pendingSustain_.store(norm01 >= 0.5f ? 1 : 0, std::memory_order_relaxed);
+        const float safe = safeClamp(norm01, 0.0f, 1.0f, 0.0f);
+        pendingSustain_.store(safe >= 0.5f ? 1 : 0, std::memory_order_relaxed);
         hasPendingSustain_.store(true, std::memory_order_release);
     }
     float getSustainNorm() const { return alloc_.sustain() ? 1.0f : 0.0f; }
 
     void setModWheelNorm(float norm01)
     {
-        modWheelNorm_.store(clamp(norm01, 0.0f, 1.0f), std::memory_order_relaxed);
+        modWheelNorm_.store(safeClamp(norm01, 0.0f, 1.0f, 0.0f), std::memory_order_relaxed);
     }
     float getModWheelNorm() const { return modWheelNorm_.load(std::memory_order_relaxed); }
 
@@ -1968,7 +2047,8 @@ public:
 
     void prepare(double sampleRate)
     {
-        sr_ = sampleRate > 8000.0 ? sampleRate : 44100.0;
+        sr_ = (isFiniteDouble(sampleRate) && sampleRate >= 8000.0 && sampleRate <= 384000.0)
+            ? sampleRate : 44100.0;
         alloc_.reset();
         alloc_.setBendRange(2.0f);
         for (int v = 0; v < kNumStabVoices; ++v)
@@ -2003,9 +2083,11 @@ public:
         engNoiseHp_.setCutoff(160.0f, sr_);
 
         reverb_.prepare(sr_);
+        safetyLimiter_.prepare(sr_);
         ctl_.prepare(sr_, 10.0f);
         idleThresholdSamples_ = (int)(sr_ * 0.5);
         idleSamples_ = idleThresholdSamples_;
+        limiterAsleep_ = true;
         audioActive_.store(false, std::memory_order_relaxed);
         snapSmoothers();
     }
@@ -2034,9 +2116,11 @@ public:
         tapeWearWalk_ = 0.0f;
         tapeDropEnv_ = 0.0f;
         reverb_.reset();
+        safetyLimiter_.reset();
         ctl_.clear();
         activeAuditionNote_ = -1;
         idleSamples_ = idleThresholdSamples_;
+        limiterAsleep_ = true;
         audioActive_.store(false, std::memory_order_relaxed);
         snapSmoothers();
     }
@@ -2095,13 +2179,13 @@ public:
         const double effBpm = safeBpm(bpm);
         const int lfo1Mode = getInt(kLfo1Mode);
         const int lfo1Div  = getInt(kLfo1Div);
-        const float lfo1Inc = (lfo1Mode == 0)
+        const float lfo1Inc = sanitizeClamp((lfo1Mode == 0)
             ? (get(kLfo1Rate) / (float)sr_)
-            : (beatsToHz(lfo1DivBeats(lfo1Div), effBpm) / (float)sr_);
-        const float lfo2Inc = get(kLfo2Rate) / (float)sr_;
-        const float lfo3Inc = 0.11f / (float)sr_;
-        const float pwmLfoInc = (0.35f + get(kLfo2Rate) * 2.0f) / (float)sr_;
-        const float flutterInc = 5.4f / (float)sr_;
+            : (beatsToHz(lfo1DivBeats(lfo1Div), effBpm) / (float)sr_), 0.0f, 0.45f);
+        const float lfo2Inc = sanitizeClamp(get(kLfo2Rate) / (float)sr_, 0.0f, 0.45f);
+        const float lfo3Inc = sanitizeClamp(0.11f / (float)sr_, 0.0f, 0.45f);
+        const float pwmLfoInc = sanitizeClamp((0.35f + get(kLfo2Rate) * 2.0f) / (float)sr_, 0.0f, 0.45f);
+        const float flutterInc = sanitizeClamp(5.4f / (float)sr_, 0.0f, 0.45f);
         const float shSlewAlpha = 1.0f - std::exp(-1.0f / (0.015f * (float)sr_));
 
         const float lfo1DepthOct = (get(kLfo1ToCutoff) * 0.01f) * 1.6f;
@@ -2169,15 +2253,15 @@ public:
                 chunkHpCut   = hpCutSmooth_.process();
                 chunkDet     = detSmooth_.process();
                 chunkWsDrive = wsDriveSmooth_.process();
-                lfo1Phase_  += lfo1Inc;
-                if (lfo1Phase_ >= 1.0f)
+                const float nextLfo1 = lfo1Phase_ + lfo1Inc;
+                if (nextLfo1 >= 1.0f)
                 {
-                    lfo1Phase_ -= 1.0f;
                     lfo1ShTarget_ = engRng_.nextBipolar();
                 }
-                lfo1ShSmooth_ += shSlewAlpha * (lfo1ShTarget_ - lfo1ShSmooth_);
-                lfo2Phase_   = wrapPhase(lfo2Phase_ + lfo2Inc);
-                pwmLfoPhase_ = wrapPhase(pwmLfoPhase_ + pwmLfoInc);
+                lfo1Phase_    = wrapPhase(nextLfo1);
+                lfo1ShSmooth_ = flushDenormal(sanitizeClamp(lfo1ShSmooth_ + shSlewAlpha * (lfo1ShTarget_ - lfo1ShSmooth_), -1.0f, 1.0f));
+                lfo2Phase_    = wrapPhase(lfo2Phase_ + lfo2Inc);
+                pwmLfoPhase_  = wrapPhase(pwmLfoPhase_ + pwmLfoInc);
             }
             ep.cutoffHz         = chunkCut;
             ep.hpCutoffHz       = chunkHpCut;
@@ -2216,7 +2300,9 @@ public:
                 for (int i = 0; i < chunk; ++i)
                 {
                     const float sigAmp = std::max(std::fabs(dryL[i]), std::fabs(dryR[i]));
-                    noiseDuckEnv_ += ((sigAmp > noiseDuckEnv_) ? duckAtk : duckRel) * (sigAmp - noiseDuckEnv_);
+                    noiseDuckEnv_ = flushDenormal(sanitizeClamp(
+                        noiseDuckEnv_ + ((sigAmp > noiseDuckEnv_) ? duckAtk : duckRel) * (sigAmp - noiseDuckEnv_),
+                        0.0f, 4.0f));
 
                     const float p = engPink_.process();
                     const float density = (ep.noiseType == 1) ? 0.9965f : 0.9988f;
@@ -2248,6 +2334,11 @@ public:
             const bool fxActive = (idleSamples_ < idleThresholdSamples_);
             if (!fxActive)
             {
+                if (!limiterAsleep_)
+                {
+                    safetyLimiter_.reset();
+                    limiterAsleep_ = true;
+                }
                 // Keep smoothers & LFO phases coherent at negligible CPU cost while FX tails sleep
                 for (int i = 0; i < chunk; ++i)
                 {
@@ -2263,6 +2354,7 @@ public:
                 pos = chunkEnd;
                 continue;
             }
+            limiterAsleep_ = false;
 
             // Stage 4 peak: summed VCA dry voice bus (before Chorus)
             float chunkEnergyPeak = 0.0f;
@@ -2296,11 +2388,11 @@ public:
 
                 if (doTapeWear)
                 {
-                    tapeWearWalk_ += 0.0015f * (engRng_.nextBipolar() - tapeWearWalk_);
+                    tapeWearWalk_ = clamp(tapeWearWalk_ + 0.0015f * (engRng_.nextBipolar() - tapeWearWalk_), -1.0f, 1.0f);
                     if (engRng_.nextFloat() > dropProbThresh)
-                        tapeDropEnv_ = std::max(tapeDropEnv_, 0.35f + 0.45f * engRng_.nextFloat());
+                        tapeDropEnv_ = clamp(std::max(tapeDropEnv_, 0.35f + 0.45f * engRng_.nextFloat()), 0.0f, 1.0f);
                     else
-                        tapeDropEnv_ *= 0.9992f;
+                        tapeDropEnv_ = flushDenormal(tapeDropEnv_ * 0.9992f);
                     wowR += wowAmt * 0.45f * tapeWearWalk_;
                 }
                 else
@@ -2329,8 +2421,11 @@ public:
 
                 dlyPhaser_.processSample(fbL, fbR, dlyPhase01);
 
-                tapeDlyL_.write(flushDenormal(sendL[i] + fbL));
-                tapeDlyR_.write(flushDenormal(sendR[i] + fbR));
+                // Soft-bound delay line write so stacked voice sends + 105% feedback stay bounded.
+                const float writeL = fastTanh((sanitize(sendL[i]) + fbL) * 0.35f) * (1.0f / 0.35f);
+                const float writeR = fastTanh((sanitize(sendR[i]) + fbR) * 0.35f) * (1.0f / 0.35f);
+                tapeDlyL_.write(flushDenormal(writeL));
+                tapeDlyR_.write(flushDenormal(writeR));
             }
 
             float outChunkL[kChunk];
@@ -2348,18 +2443,18 @@ public:
             for (int i = 0; i < chunk; ++i)
             {
                 const float fxComp = fxCompBase * stageGain5Smooth_.process();
-                const float fxL = sanitize(outChunkL[i]) * fxComp;
-                const float fxR = sanitize(outChunkR[i]) * fxComp;
+                const float fxL = sanitizeClamp(outChunkL[i] * fxComp, -32.0f, 32.0f);
+                const float fxR = sanitizeClamp(outChunkR[i] * fxComp, -32.0f, 32.0f);
                 const float fxPeak = std::max(std::fabs(fxL), std::fabs(fxR));
                 blockStagePeaks[5] = std::max(blockStagePeaks[5], fxPeak);
 
                 const float g = masterSmooth_.process();
-                const float preLimL = fxL * g;
-                const float preLimR = fxR * g;
-                blockStagePeaks[0] = std::max(blockStagePeaks[0], std::max(std::fabs(preLimL), std::fabs(preLimR)));
+                float yL = fxL * g;
+                float yR = fxR * g;
+                blockStagePeaks[0] = std::max(blockStagePeaks[0], std::max(std::fabs(yL), std::fabs(yR)));
 
-                const float yL = fastTanh(preLimL) * 0.96f;
-                const float yR = fastTanh(preLimR) * 0.96f;
+                // End-of-chain stereo-linked safety limiter (finite guard, DC block, lookahead -1 dBFS brickwall, sustained-RMS guard, hard clamp)
+                safetyLimiter_.processSample(yL, yR);
                 dstL[i] = yL;
                 dstR[i] = yR;
                 const float outP = std::max(std::fabs(yL), std::fabs(yR));
@@ -2443,7 +2538,8 @@ public:
         if (!getU32(ver) || !getU32(prog) || !getU32(count)) return false;
         if ((int)prog >= 0 && (int)prog < numPrograms())
             currentProgram_.store((int)prog, std::memory_order_relaxed);
-        for (uint32_t i = 0; i < count; ++i)
+        const uint32_t maxRead = std::min<uint32_t>(count, 1024u);
+        for (uint32_t i = 0; i < maxRead; ++i)
         {
             uint32_t bits = 0;
             if (!getU32(bits)) break;
@@ -2577,8 +2673,17 @@ private:
                 chorus_.reset();
                 tapeDlyL_.reset();
                 tapeDlyR_.reset();
+                dlyHpL_.reset();
+                dlyHpR_.reset();
+                dlyLpL_.reset();
+                dlyLpR_.reset();
+                tapeDropLpL_.reset();
+                tapeDropLpR_.reset();
+                tapeWearWalk_ = 0.0f;
+                tapeDropEnv_ = 0.0f;
                 dlyPhaser_.reset();
                 reverb_.reset();
+                safetyLimiter_.reset();
             }
             else
             {
@@ -2807,9 +2912,11 @@ private:
     DelayLoopPhaser dlyPhaser_;
     float tapeWearWalk_ = 0.0f, tapeDropEnv_ = 0.0f;
     DubReverb reverb_;
+    StereoSafetyLimiter safetyLimiter_;
     MidiControllers ctl_;
     int idleSamples_ = 0;
     int idleThresholdSamples_ = 22050;
+    bool limiterAsleep_ = true;
 };
 
 } // namespace dubsynth

@@ -14,6 +14,7 @@
 #define MPC_DSP_NOISE_H
 
 #include <cstdint>
+#include "math.h"
 
 namespace mpc {
 namespace dsp {
@@ -56,10 +57,10 @@ public:
     float process()
     {
         const float white = rng_.nextBipolar();
-        b0_ = 0.99765f * b0_ + white * 0.0990460f;
-        b1_ = 0.96300f * b1_ + white * 0.2965164f;
-        b2_ = 0.57000f * b2_ + white * 1.0526913f;
-        return (b0_ + b1_ + b2_ + white * 0.1848f) * 0.14f;   // peaks ~1.0, RMS ~0.24
+        b0_ = flushDenormal(0.99765f * b0_ + white * 0.0990460f);
+        b1_ = flushDenormal(0.96300f * b1_ + white * 0.2965164f);
+        b2_ = flushDenormal(0.57000f * b2_ + white * 1.0526913f);
+        return sanitizeClamp((b0_ + b1_ + b2_ + white * 0.1848f) * 0.14f, -2.0f, 2.0f);   // peaks ~1.0, RMS ~0.24
     }
 private:
     Xorshift32 rng_;

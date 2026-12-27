@@ -21,6 +21,7 @@
 #define MPC_DSP_BIQUAD_H
 
 #include <cmath>
+#include "math.h"
 
 namespace mpc {
 namespace dsp {
@@ -59,13 +60,13 @@ struct BiquadCoeffs
     static BiquadCoeffs peak(double sr, float hz, float q, float gainDb)
     {
         float w, c, s, alpha; common(sr, hz, q, w, c, s, alpha);
-        const float A = std::pow(10.0f, gainDb / 40.0f);
+        const float A = std::pow(10.0f, sanitizeClamp(gainDb, -36.0f, 36.0f) / 40.0f);
         return normalise(1.0f + alpha * A, -2.0f * c, 1.0f - alpha * A, 1.0f + alpha / A, -2.0f * c, 1.0f - alpha / A);
     }
     static BiquadCoeffs lowShelf(double sr, float hz, float q, float gainDb)
     {
         float w, c, s, alpha; common(sr, hz, q, w, c, s, alpha);
-        const float A = std::pow(10.0f, gainDb / 40.0f);
+        const float A = std::pow(10.0f, sanitizeClamp(gainDb, -36.0f, 36.0f) / 40.0f);
         const float sa = 2.0f * std::sqrt(A) * alpha;
         return normalise(A * ((A + 1.0f) - (A - 1.0f) * c + sa),
                          2.0f * A * ((A - 1.0f) - (A + 1.0f) * c),
@@ -77,7 +78,7 @@ struct BiquadCoeffs
     static BiquadCoeffs highShelf(double sr, float hz, float q, float gainDb)
     {
         float w, c, s, alpha; common(sr, hz, q, w, c, s, alpha);
-        const float A = std::pow(10.0f, gainDb / 40.0f);
+        const float A = std::pow(10.0f, sanitizeClamp(gainDb, -36.0f, 36.0f) / 40.0f);
         const float sa = 2.0f * std::sqrt(A) * alpha;
         return normalise(A * ((A + 1.0f) + (A - 1.0f) * c + sa),
                          -2.0f * A * ((A - 1.0f) + (A + 1.0f) * c),
@@ -90,18 +91,22 @@ struct BiquadCoeffs
 private:
     static void common(double sr, float hz, float q, float& w, float& c, float& s, float& alpha)
     {
-        const float nyq = 0.49f * (float)sr;
-        if (hz > nyq) hz = nyq;
-        if (hz < 1.0f) hz = 1.0f;
-        if (q < 0.025f) q = 0.025f;
-        w = 2.0f * 3.14159265358979f * hz / (float)sr;
+        const double safeSr = (isFiniteDouble(sr) && sr >= 8000.0 && sr <= 768000.0) ? sr : 44100.0;
+        const float nyq = std::fmin(20000.0f, 0.45f * (float)safeSr);
+        hz = safeClamp(hz, 1.0f, nyq, 1000.0f);
+        q  = safeClamp(q, 0.025f, 25.0f, 0.7071f);
+        w = 2.0f * 3.14159265358979f * hz / (float)safeSr;
         c = std::cos(w); s = std::sin(w);
         alpha = s / (2.0f * q);
     }
     static BiquadCoeffs normalise(float b0, float b1, float b2, float a0, float a1, float a2)
     {
+        if (!isFiniteFloat(a0) || std::fabs(a0) < 1.0e-7f) return identity();
         BiquadCoeffs k; const float inv = 1.0f / a0;
         k.b0 = b0 * inv; k.b1 = b1 * inv; k.b2 = b2 * inv; k.a1 = a1 * inv; k.a2 = a2 * inv;
+        if (!isFiniteFloat(k.b0) || !isFiniteFloat(k.b1) || !isFiniteFloat(k.b2) ||
+            !isFiniteFloat(k.a1) || !isFiniteFloat(k.a2))
+            return identity();
         return k;
     }
 };
@@ -114,10 +119,18 @@ public:
     void reset() { z1_ = z2_ = 0.0f; }
     float process(float x)
     {
+        x = sanitizeClamp(x, -32.0f, 32.0f);
         const float y = c_.b0 * x + z1_;
-        z1_ = c_.b1 * x - c_.a1 * y + z2_;
-        z2_ = c_.b2 * x - c_.a2 * y;
-        return y;
+        const float nz1 = c_.b1 * x - c_.a1 * y + z2_;
+        const float nz2 = c_.b2 * x - c_.a2 * y;
+        if (!isFiniteFloat(y) || !isFiniteFloat(nz1) || !isFiniteFloat(nz2))
+        {
+            z1_ = z2_ = 0.0f;
+            return 0.0f;
+        }
+        z1_ = flushDenormal(clamp(nz1, -32.0f, 32.0f));
+        z2_ = flushDenormal(clamp(nz2, -32.0f, 32.0f));
+        return clamp(y, -32.0f, 32.0f);
     }
     void processBlock(float* inout, int n) { for (int i = 0; i < n; ++i) inout[i] = process(inout[i]); }
 private:

@@ -25,6 +25,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include "math.h"
 
 namespace mpc {
 namespace dsp {
@@ -99,12 +100,17 @@ public:
     void voiceFinished(int v) { if (v >= 0 && v < N) slots_[v] = Slot(); }
 
     // Pitch bend: raw -8192..8191 (MidiEvent::pitchBend()) with range in semitones.
-    void setBendRange(float semitones) { bendRange_ = semitones; updateBend(); }
-    void setPitchBend(int raw) { bend_ = (float)raw / 8192.0f; updateBend(); }
-    void setPitchBendNormalised(float bipolar) { bend_ = bipolar; updateBend(); }
+    void setBendRange(float semitones) { bendRange_ = safeClamp(semitones, 0.0f, 48.0f, 2.0f); updateBend(); }
+    void setPitchBend(int raw) { bend_ = clamp((float)raw / 8192.0f, -1.0f, 1.0f); updateBend(); }
+    void setPitchBendNormalised(float bipolar) { bend_ = safeClamp(bipolar, -1.0f, 1.0f, 0.0f); updateBend(); }
     float bendRatio() const { return bendRatio_; }
     float bendSemitones() const { return bend_ * bendRange_; }
-    float noteToHz(float note, float a4 = 440.0f) const { return a4 * std::pow(2.0f, (note - 69.0f) / 12.0f) * bendRatio_; }
+    float noteToHz(float note, float a4 = 440.0f) const
+    {
+        const float n = safeClamp(note, -24.0f, 150.0f, 60.0f);
+        const float ref = safeClamp(a4, 20.0f, 2000.0f, 440.0f);
+        return ref * std::pow(2.0f, (n - 69.0f) / 12.0f) * bendRatio_;
+    }
 
     const Slot& slot(int v) const { return slots_[v]; }
     bool isActive(int v) const { return slots_[v].active; }

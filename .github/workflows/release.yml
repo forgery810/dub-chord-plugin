@@ -105,6 +105,7 @@ jobs:
         run: |
           codesign --force --deep --sign - "build-mac/Dub Synth.vst3"
           codesign --force --deep --sign - "build-mac/Dub Synth.component"
+          ./build-mac/test_dsp_safety
           ./build-mac/test_vst3_mac "build-mac/Dub Synth.vst3/Contents/MacOS/Dub Synth"
 
           sudo mkdir -p "/Library/Audio/Plug-Ins/Components"

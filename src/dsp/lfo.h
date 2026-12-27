@@ -34,12 +34,20 @@ public:
     enum class Shape { Sine = 0, Triangle, Saw, Square, SampleHold };
     static std::vector<std::string> shapeNames() { return {"Sine", "Triangle", "Saw", "Square", "S&H"}; }   // constructor only (allocates)
 
-    void setSampleRate(double sr) { sr_ = (float)sr; setFrequency(hz_); }
+    void setSampleRate(double sr)
+    {
+        sr_ = (isFiniteDouble(sr) && sr >= 8000.0 && sr <= 768000.0) ? (float)sr : 44100.0f;
+        setFrequency(hz_);
+    }
     void setShape(Shape s) { shape_ = s; }
     void setShape(int choiceIndex) { shape_ = (Shape)clamp(choiceIndex, 0, 4); }
-    void setFrequency(float hz) { hz_ = hz; inc_ = clamp(hz / sr_, 0.0f, 0.5f); }
+    void setFrequency(float hz)
+    {
+        hz_ = safeClamp(hz, 0.0f, 0.45f * sr_, 1.0f);
+        inc_ = sanitizeClamp(hz_ / sr_, 0.0f, 0.45f);
+    }
     // One cycle per `beats` quarter notes at the given tempo.
-    void setTempoSync(double bpm, float beats) { setFrequency(beatsToHz(beats, bpm)); beats_ = beats; }
+    void setTempoSync(double bpm, float beats) { setFrequency(beatsToHz(beats, bpm)); beats_ = safeClamp(beats, 0.001f, 1024.0f, 1.0f); }
     // Jump to the phase implied by the song position (call per block while playing).
     void syncToPpq(double ppqPos) { if (beats_ > 0.0f) phase_ = wrapPhase(ppqPhase(ppqPos, beats_) + offset_); }
     // Phase offset 0..1 added to the sync phase / used by reset().
@@ -48,6 +56,7 @@ public:
 
     float process()
     {
+        phase_ = wrapPhase(phase_);
         float y;
         switch (shape_)
         {
@@ -58,10 +67,11 @@ public:
             case Shape::SampleHold:
             default:              y = held_; break;
         }
-        phase_ += inc_;
-        if (phase_ >= 1.0f) { phase_ -= 1.0f; held_ = rng_.nextBipolar(); }
-        last_ = y;
-        return y;
+        const float nextPhase = phase_ + inc_;
+        if (nextPhase >= 1.0f) { held_ = rng_.nextBipolar(); }
+        phase_ = wrapPhase(nextPhase);
+        last_ = sanitizeClamp(y, -1.0f, 1.0f);
+        return last_;
     }
     float last() const { return last_; }
     float unipolar() const { return 0.5f * (last_ + 1.0f); }
